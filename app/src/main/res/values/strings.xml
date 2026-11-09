@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">Minimal Wi-Fi over LoRa</string>
+    <!-- Начальное окно -->
+    <string name="start_scan_button">Начать сканирование</string>
+    <string name="scanning_buton">Идет сканирование…</string>
+
+</resources>
