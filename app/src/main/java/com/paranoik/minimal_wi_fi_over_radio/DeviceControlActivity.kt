@@ -3,7 +3,6 @@ package com.paranoik.minimal_wi_fi_over_radio
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothProfile
-import android.content.Context
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -14,29 +13,23 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.material3.Button
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextField
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.tooling.preview.Preview
-import androidx.lifecycle.Lifecycle
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.lifecycle.lifecycleScope
-import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.paranoik.minimal_wi_fi_over_radio.ui.theme.MinimalWiFiOverRadioTheme
-import kotlinx.coroutines.flow.collect
-import kotlinx.coroutines.launch
 
 class DeviceControlActivity : ComponentActivity() {
     @SuppressLint("MissingPermission")
@@ -57,17 +50,6 @@ class DeviceControlActivity : ComponentActivity() {
         val viewModel = ViewModelProvider(this)[DeviceViewModel::class.java]
         viewModel.connectToDevice(bluetoothDevice)
 
-        val responseCompiler = ResponseCompile()
-
-        lifecycleScope.launch {
-            repeatOnLifecycle(Lifecycle.State.STARTED) {
-                viewModel.receivedPackets.collect { pkt ->
-                    val responseState = responseCompiler.addPacket(pkt)
-                    updateUIResponseState(responseState)
-                }
-            }
-        }
-
         setContent {
             MinimalWiFiOverRadioTheme {
                 Scaffold(modifier = Modifier.fillMaxSize()) { innerPadding ->
@@ -80,10 +62,6 @@ class DeviceControlActivity : ComponentActivity() {
             }
         }
     }
-
-    private fun updateUIResponseState(responseState: ResponseState) {
-
-    }
 }
 
 @Composable
@@ -93,24 +71,79 @@ fun ControlPage(device: BluetoothDevice) {
 
     Header(deviceName)
     ControlMenu(device)
+    Row(Modifier.width(10.dp).background(color = Color.Black)) {}
+    ResponseContent()
 }
+
+@Composable
+fun ResponseContent(viewModel: DeviceViewModel = viewModel()) {
+    val responseState by viewModel.responseCompiler.responseState.collectAsStateWithLifecycle()
+
+    responseState.error?.let { error ->
+        Text(text = error, color = Color.Red)
+    }
+
+    val response = responseState.responseBytes.decodeToString()
+    if (response.isNotBlank()) {
+        Text(text = response)
+    }
+}
+
+@Composable
+@SuppressLint("MissingPermission")
+fun SendCommandButton(
+    deviceState: DeviceState,
+    commandText: String,
+    onCommandSent: () -> Unit,
+    viewModel: DeviceViewModel = viewModel()
+) {
+    var isEnabled: Boolean = false
+    var buttonText: String = ""
+
+    when (deviceState.statusSendingLastCommand) {
+        StatusSending.BLE_SENDING, StatusSending.WAIT_ACK -> {
+            isEnabled = false
+            buttonText = "Ожидаем подтверждение"
+        }
+
+        StatusSending.WAIT_FINISH_SESSION -> {
+            isEnabled = false
+            buttonText = "Получаем пакеты"
+        }
+
+        StatusSending.SUCCESS, StatusSending.NO_SET, StatusSending.ERROR -> {
+            isEnabled = true
+            buttonText = "Отправить"
+        }
+    }
+
+    Button(
+        onClick = {
+            viewModel.sendCommand(commandText)
+            onCommandSent()
+        },
+        enabled = commandText.isNotBlank() && isEnabled
+    ) {
+        Text(buttonText)
+    }
+}
+
 
 @Composable
 @SuppressLint("MissingPermission")
 fun ControlMenu(device: BluetoothDevice, viewModel: DeviceViewModel = viewModel()) {
     // Старый способ - продолжает собирать данные когда экран скрыт
 //    val connectionState by viewModel.connectionState.collectAsState()
-    val context = LocalContext.current
     val deviceState by viewModel.deviceState.collectAsStateWithLifecycle()
     var commandText by remember { mutableStateOf("") }
 
-    when(deviceState.connectionState) {
-        BluetoothProfile.STATE_CONNECTING -> {
-            Text("Подключение...")
-        }
+    Column {
+        when(deviceState.connectionState) {
+            BluetoothProfile.STATE_CONNECTING -> {
+                Text("Подключение...")
+            }
 
-        BluetoothProfile.STATE_CONNECTED -> {
-            Column() {
+            BluetoothProfile.STATE_CONNECTED -> {
                 Text("Подключение установлено")
                 TextField(
                     value = commandText,
@@ -119,20 +152,15 @@ fun ControlMenu(device: BluetoothDevice, viewModel: DeviceViewModel = viewModel(
                     },
                     label = { Text("Команда") }
                 )
-                Button(
-                    onClick = {
-                        viewModel.sendCommand(commandText)
-                        commandText = ""
-                    },
-                    enabled = commandText.isNotBlank()
-                ) {
-                    Text("Отправить")
-                }
+                SendCommandButton(
+                    deviceState,
+                    commandText,
+                    { commandText = "" },
+                    viewModel = viewModel
+                )
             }
-        }
 
-        BluetoothProfile.STATE_DISCONNECTED -> {
-            Column {
+            BluetoothProfile.STATE_DISCONNECTED -> {
                 Text("Устройство отключено...")
                 Button(
                     onClick = {
@@ -152,13 +180,5 @@ fun Header(deviceName: String) {
         Modifier.background(Color.Gray)
     ) {
         Text(deviceName)
-    }
-}
-
-@Preview(showBackground = true)
-@Composable
-fun GreetingPreview() {
-    MinimalWiFiOverRadioTheme {
-        Header("Minimal_Wi-Fi_over_Radio")
     }
 }

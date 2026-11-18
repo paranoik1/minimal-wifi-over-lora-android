@@ -40,6 +40,13 @@ dependencies {
     implementation(libs.kotlin.stdlib)
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.activity.compose)
+    // постфикс @aar означает Android Archive - нужен для того,
+    // чтобы zstd-jni смог корректно найти скомпилированный zstd
+    implementation(libs.zstd.jni) {
+        artifact {
+            type = "aar"
+        }
+    }
     implementation(libs.androidx.activity.ktx)
     implementation(libs.androidx.appcompat)
     implementation(libs.androidx.compose.material3)
@@ -53,6 +60,13 @@ dependencies {
     implementation(libs.androidx.compose.material.icons.extended)
     implementation(libs.material)
     testImplementation(libs.junit)
+
+//    testImplementation(libs.zstd.jni) {
+//        artifact {
+//            type = "linux_amd64"
+//        }
+//    }
+    testImplementation("com.github.luben:zstd-jni:1.5.7-17:linux_amd64")
     androidTestImplementation(platform(libs.androidx.compose.bom))
     androidTestImplementation(libs.androidx.compose.ui.test.junit4)
     androidTestImplementation(libs.androidx.espresso.core)

@@ -194,10 +194,6 @@ class Packet(
         return crc8(toBytesWithoutCrc())
     }
 
-    fun checkCrc(): Boolean {
-        return calculateCrc() == crc
-    }
-
     override fun equals(other: Any?): Boolean {
         if (other !is Packet) {
             return false

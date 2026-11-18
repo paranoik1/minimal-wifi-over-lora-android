@@ -9,23 +9,23 @@ import android.bluetooth.BluetoothGatt
 import android.bluetooth.BluetoothGattCallback
 import android.bluetooth.BluetoothGattCharacteristic
 import android.bluetooth.BluetoothGattConnectionSettings
+import android.bluetooth.BluetoothGattDescriptor
 import android.bluetooth.BluetoothProfile
-import android.content.Context
 import android.os.Build
 import android.util.Log
 import androidx.annotation.RequiresPermission
 import androidx.lifecycle.AndroidViewModel
-import androidx.lifecycle.ViewModel
-import kotlinx.coroutines.channels.BufferOverflow
-import kotlinx.coroutines.flow.MutableSharedFlow
+import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
-import java.util.concurrent.Executor
+import kotlinx.coroutines.launch
+import java.util.UUID
 
 
 enum class StatusSending {
-    SENDING, SUCCESS, ERROR, NO_SET
+    BLE_SENDING, WAIT_ACK, WAIT_FINISH_SESSION, SUCCESS, ERROR, NO_SET
 }
 
 data class DeviceState(
@@ -35,22 +35,102 @@ data class DeviceState(
 )
 
 
+const val PROCESS_PKT_TAG = "PROCESS_PACKET"
+
+
 class DeviceViewModel (application: Application) : AndroidViewModel(application) {
     private var bluetoothGatt: BluetoothGatt? = null
     private var _deviceState = MutableStateFlow(DeviceState())
     val deviceState = _deviceState.asStateFlow()
     private val appContext = getApplication<Application>()
+    val responseCompiler = ResponseCompiler()
 
-    private val _receivedPackets = MutableSharedFlow<Packet>(
-        replay = 0,
-        extraBufferCapacity = 50,
-        onBufferOverflow = BufferOverflow.DROP_OLDEST
-    )
-    val receivedPackets = _receivedPackets.asSharedFlow()
+//    private val _receivedPackets = MutableSharedFlow<Packet>(
+//        replay = 0,
+//        extraBufferCapacity = 100,
+//        onBufferOverflow = BufferOverflow.DROP_OLDEST
+//    )
+//    val receivedPackets = _receivedPackets.asSharedFlow()
+    private val receivedPacketsHashes: MutableList<Int> = mutableListOf()
+    private val packetsChannel = Channel<Packet>(capacity = 200)
 
     private val userId = 1u;
 
+    init {
+        viewModelScope.launch(Dispatchers.Default) {
+            for (pkt in packetsChannel) {
+                processPacket(pkt)
+                if (responseCompiler.responseState.value.isFinal)
+                    _deviceState.value = _deviceState.value.copy(
+                        statusSendingLastCommand = StatusSending.SUCCESS
+                    )
+            }
+        }
+    }
+
+    private fun processPacket(pkt: Packet) {
+        if (pkt.userId != userId) {
+            Log.d(PROCESS_PKT_TAG, "Получен пакет другого" +
+                    " пользователя, отбрасываем: userId=${pkt.userId}")
+            return
+        }
+
+        if (receivedPacketsHashes.contains(pkt.hashCode())) {
+            Log.d(PROCESS_PKT_TAG, "Получен дубликат, отбрасываем...")
+            return
+        }
+
+        receivedPacketsHashes.add(pkt.hashCode())
+
+        if (pkt.msgType == MessageType.ACK_SERVER) {
+            Log.d(PROCESS_PKT_TAG, "Получен ACK от сервера, ожидаем получение пакетов")
+            _deviceState.value = _deviceState.value.copy(
+                statusSendingLastCommand = StatusSending.WAIT_FINISH_SESSION
+            )
+            return
+        }
+
+        Log.d(PROCESS_PKT_TAG, "Получен пакет - $pkt")
+
+//            _receivedPackets.tryEmit(pkt)
+//        receivedResponsePacketsIds.add(pkt.pktId)
+        responseCompiler.addPacket(pkt)
+    }
+
     private val bluetoothGattCallback = object : BluetoothGattCallback() {
+        @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+        override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
+            super.onMtuChanged(gatt, mtu, status)
+
+            if (status == BluetoothGatt.GATT_SUCCESS) {
+                Log.d("MTU_CHANGE", "MTU $mtu")
+            } else {
+                Log.d("MTU_CHANGE", "Не удачное изменение MTU (${mtu}) -> $status")
+            }
+
+            val success = gatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
+            if (success) {
+                Log.d("BLE_GATT", "Успешная смена приоритета подключения")
+            } else {
+                Log.e("BLE_GATT", "Произошла Ошибка при смене приоритета подключения")
+            }
+        }
+
+        @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+        override fun onDescriptorWrite(
+            gatt: BluetoothGatt?,
+            descriptor: BluetoothGattDescriptor?,
+            status: Int
+        ) {
+            super.onDescriptorWrite(gatt, descriptor, status)
+
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                Log.d("DESCRIPTOR_WRITE", "Не удалось включить notify -> $status")
+            }
+            // Запрашиваем нужный MTU
+            gatt?.requestMtu(250)
+        }
+
         @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
         override fun onConnectionStateChange(gatt: BluetoothGatt?, status: Int, newState: Int) {
             super.onConnectionStateChange(gatt, status, newState)
@@ -100,6 +180,22 @@ class DeviceViewModel (application: Application) : AndroidViewModel(application)
 
             // Подписываемся на уведомление характеристики
             gatt.setCharacteristicNotification(characteristic, true)
+
+            val cccdUuid = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
+            val cccd = characteristic.getDescriptor(cccdUuid)
+            if (cccd == null) {
+                Log.e("BLE_GATT", "CCCD не найден в характеристике уведомлений")
+                return
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                gatt.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+            } else {
+                @Suppress("DEPRECATION")
+                cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                @Suppress("DEPRECATION")
+                gatt.writeDescriptor(cccd)
+            }
         }
 
         override fun onCharacteristicChanged(
@@ -107,15 +203,10 @@ class DeviceViewModel (application: Application) : AndroidViewModel(application)
             characteristic: BluetoothGattCharacteristic,
             value: ByteArray
         ) {
+            Log.d("Change", "Пакет: ${value.size}B")
             super.onCharacteristicChanged(gatt, characteristic, value)
             val pkt = Packet.fromBytes(value)
-            if (pkt.userId != userId) {
-                Log.d("NOTIFY_BLE", "Получен пакет другого" +
-                        " пользователя, отбрасываем: userId=${pkt.userId}")
-                return
-            }
-            _receivedPackets.tryEmit(pkt)
-            Log.d("NOTIFY_BLE", "Сообщение: ${pkt.msgType.name}")
+            packetsChannel.trySend(pkt)
         }
 
         override fun onCharacteristicWrite(
@@ -135,7 +226,7 @@ class DeviceViewModel (application: Application) : AndroidViewModel(application)
 
             Log.d("GAT_WRITE", "Успешная запись характеристики")
             _deviceState.value = _deviceState.value.copy(
-                statusSendingLastCommand = StatusSending.SUCCESS,
+                statusSendingLastCommand = StatusSending.WAIT_ACK,
                 errorStatusCode = 0
             )
         }
@@ -165,7 +256,7 @@ class DeviceViewModel (application: Application) : AndroidViewModel(application)
     @RequiresPermission(android.Manifest.permission.BLUETOOTH_CONNECT)
     fun sendCommand(command: String) {
         _deviceState.value = _deviceState.value.copy(
-            statusSendingLastCommand = StatusSending.SENDING
+            statusSendingLastCommand = StatusSending.BLE_SENDING
         )
         val packet = createMsgRequestPacket(command.toByteArray())
         sendPacketToDevice(packet)
@@ -192,13 +283,15 @@ class DeviceViewModel (application: Application) : AndroidViewModel(application)
 
             @Suppress("DEPRECATION")
             characteristic.value = pktRaw
+            @Suppress("DEPRECATION")
+            bluetoothGatt?.writeCharacteristic(characteristic)
         }
     }
 
     private fun createMsgRequestPacket(payload: ByteArray): Packet {
 //        val ecnryptPayload
         return Packet(
-            1u,
+            userId,
             MessageType.MSG_REQUEST,
             0u,
             0u,
