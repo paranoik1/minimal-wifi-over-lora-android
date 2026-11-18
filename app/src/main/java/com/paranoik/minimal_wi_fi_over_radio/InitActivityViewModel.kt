@@ -11,12 +11,15 @@ import android.bluetooth.BluetoothGattConnectionSettings
 import android.bluetooth.BluetoothManager
 import android.bluetooth.le.BluetoothLeScanner
 import android.bluetooth.le.ScanCallback
+import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
+import android.bluetooth.le.ScanSettings
 import android.content.Context
 import android.content.Context.BLUETOOTH_SERVICE
 import android.content.Intent
 import android.os.Handler
 import android.os.Looper
+import android.os.ParcelUuid
 import android.util.Log
 import androidx.annotation.RequiresPermission
 import androidx.core.app.ActivityCompat.startActivityForResult
@@ -25,6 +28,7 @@ import androidx.lifecycle.ViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.UUID
+import kotlin.uuid.toKotlinUuid
 
 
 // data class (аналог в питоне: dataclass)
@@ -53,6 +57,16 @@ class InitActivityViewModel(application: Application) : AndroidViewModel(applica
     private var bluetoothManager: BluetoothManager? = null
     private var bluetoothAdapter: BluetoothAdapter? = null
     private val appContext = getApplication<Application>()
+    private val scanFilters: List<ScanFilter> = listOf(
+        ScanFilter.Builder()
+            .setServiceUuid(ParcelUuid(SERVICE_UUID))
+            .build()
+    )
+
+    private val scanSettings = ScanSettings.Builder()
+        .setPhy(ScanSettings.PHY_LE_ALL_SUPPORTED)
+        .setMatchMode(ScanSettings.CALLBACK_TYPE_FIRST_MATCH)
+        .build()
 
     private val leScanCallback = object : ScanCallback() {
         @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
@@ -61,18 +75,11 @@ class InitActivityViewModel(application: Application) : AndroidViewModel(applica
             // Чтобы подписчик на состояние _uiState получал уведомление об изменении состояния,
             // необходимо менять value, а не просто добавлять новый элемент в список
 //            _uiState.value.foundedBleDevices.add(result.device)
+            Log.d("BLE_SCAN", result.device.address);
             val scanRecord = result.scanRecord ?: return
             val device = result.device ?: return
             // Иногда scanRecord.serviceUuids возвращают null, а не пустой список
             if (scanRecord.serviceUuids == null) return
-
-            if (scanRecord.serviceUuids.none {uuid -> uuid.uuid == SERVICE_UUID}) {
-                Log.d(
-                    "BLE_SCAN",
-                    "Неподходящее устройство: ${device.name ?: "Unknown"} (${device.address})"
-                )
-                return
-            }
 
             val currentDevices = _uiState.value.foundedBleDevices
 
@@ -131,7 +138,7 @@ class InitActivityViewModel(application: Application) : AndroidViewModel(applica
 
         val bleScanner = bluetoothAdapter!!.bluetoothLeScanner
         bleScanner?.let {
-            bleScanner.startScan(leScanCallback)
+            bleScanner.startScan(scanFilters, scanSettings, leScanCallback)
             handler.postDelayed({ stopScanning() }, 5000)
             // Необходимо менять value значение, чтобы StateFlow уведомлял
             // "подписчиков" о том, что значение было обновлено
