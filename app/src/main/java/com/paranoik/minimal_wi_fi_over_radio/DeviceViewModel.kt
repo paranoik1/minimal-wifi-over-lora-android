@@ -43,7 +43,7 @@ class DeviceViewModel (application: Application) : AndroidViewModel(application)
     private var _deviceState = MutableStateFlow(DeviceState())
     val deviceState = _deviceState.asStateFlow()
     private val appContext = getApplication<Application>()
-    val responseCompiler = ResponseCompiler()
+    val responseCompiler = ResponseCompiler(application.appContainer.compressionHelper)
 
 //    private val _receivedPackets = MutableSharedFlow<Packet>(
 //        replay = 0,

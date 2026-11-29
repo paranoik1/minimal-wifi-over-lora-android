@@ -1,0 +1,62 @@
+package com.paranoik.minimal_wi_fi_over_radio
+
+import android.app.Application
+import android.content.Context
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+
+/**
+ * Контейнер зависимостей уровня всего приложения (DI Container).
+ *
+ * Живет внутри класса App (Application) на протяжении всего времени работы процесса приложения.
+ * Все синглтоны (репозиторий сохраненных устройств, BLE сканер, BLE менеджер подключений,
+ * менеджер LoRa-сессий) хранятся здесь, чтобы не зависеть от жизненного цикла экранов (Activity).
+ */
+class AppContainer(context: Context) {
+
+    private val appContext: Context = context.applicationContext
+
+    /**
+     * Общий CoroutineScope приложения для фоновых задач (очередь GATT, таймеры отчетов сессий).
+     * SupervisorJob гарантирует, что ошибка в одной дочерней корутине не отменит остальные.
+     */
+    val applicationScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    /**
+     * Помощник распаковки Zstd с предзагруженным словарем markdown_response_dict.
+     */
+    val compressionHelper: CompressionHelper by lazy {
+        CompressionHelper.fromContext(appContext)
+    }
+
+    /**
+     * Хранилище ранее подключенных клиентских устройств ESP32.
+     */
+    val savedDevicesRepository: SavedDevicesRepository by lazy {
+        SavedDevicesRepository(appContext)
+    }
+}
+
+
+/**
+ * Главный класс приложения, который создается ОС Android один раз при старте процесса.
+ * Хранит в себе AppContainer со всеми синглтонами.
+ */
+class App : Application() {
+
+    lateinit var container: AppContainer
+        private set
+
+    override fun onCreate() {
+        super.onCreate()
+        container = AppContainer(applicationContext)
+    }
+}
+
+/**
+ * Удобное свойство-расширение (Extension Property), позволяющее из любого Context
+ * (Activity, Service, AndroidViewModel) обратиться к контейнеру через `context.appContainer`.
+ */
+val Context.appContainer: AppContainer
+    get() = (applicationContext as App).container

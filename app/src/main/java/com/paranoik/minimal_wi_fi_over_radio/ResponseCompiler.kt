@@ -28,7 +28,7 @@ data class ResponseState(
 )
 
 class ResponseCompiler(
-    private val compressionHelper: CompressionHelper = CompressionHelper()
+    private val compressionHelper: CompressionHelper
 ) {
     private val _responseState = MutableStateFlow(ResponseState())
     val responseState = _responseState.asStateFlow()
