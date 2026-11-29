@@ -7,8 +7,9 @@ import java.security.MessageDigest
 import kotlin.experimental.and
 
 
+const val MAX_PACKET_SIZE = 230
 const val METADATA_PACKET_SIZE = 5
-const val PACKET_PAYLOAD_LENGTH = 220
+const val PACKET_PAYLOAD_LENGTH = MAX_PACKET_SIZE - METADATA_PACKET_SIZE
 
 const val USER_ID_BITS = 4
 const val PACKET_ID_BITS = 2 * 8

@@ -1,15 +1,12 @@
 package com.paranoik.minimal_wi_fi_over_radio
 
+import com.github.luben.zstd.ZstdCompressCtx
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import org.junit.Assert.*
 import org.junit.Test
 
-import org.junit.Assert.*
-import kotlin.toUByte
-
-/**
- * Example local unit test, which will execute on the development machine (host).
- *
- * See [testing documentation](http://d.android.com/tools/testing).
- */
 class PacketTests {
     @Test
     fun packetFromBytes() {
@@ -23,7 +20,6 @@ class PacketTests {
         assertEquals(pkt.sessionId, 1u)
         assertEquals(pkt.flags, 0u)
         assertEquals(pkt.pktId, 0u)
-        assertEquals(pkt.sessionId, 1u)
         assertEquals(pkt.crc, 188.toUByte())
     }
 
@@ -50,8 +46,145 @@ class PacketTests {
             .map { it.toInt(16).toByte() }
             .toByteArray()
         val packet = Packet.fromBytes(bytes)
-        println(packet)
-        val chunk = decompressChunk(packet.payload)
-        println(chunk.decodeToString())
+        val chunk = CompressionHelper().decompress(packet.payload, ExpectedResponseType.TEXT)
+        assertTrue(chunk.decodeToString().isNotBlank())
+    }
+
+    @Test
+    fun expectedResponseTypeDetectionTest() {
+        assertEquals(
+            ExpectedResponseType.MARKDOWN,
+            ExpectedResponseType.detectFromPayload("https://habr.com/ru/articles/123/")
+        )
+        assertEquals(
+            ExpectedResponseType.MARKDOWN,
+            ExpectedResponseType.detectFromPayload("  http://example.com ")
+        )
+        assertEquals(
+            ExpectedResponseType.IMAGE,
+            ExpectedResponseType.detectFromPayload("img=https://example.com/logo.png")
+        )
+        assertEquals(
+            ExpectedResponseType.TEXT,
+            ExpectedResponseType.detectFromPayload("ping")
+        )
+    }
+
+    @Test
+    fun missingPacketsReportFormattingAndChunkingTest() {
+        // Предположим, maxPktId = 20, получены только 0, 16, 17, 19, 20.
+        // Значит пропущены: 1-15 и 18 -> ожидаем строку "1-15;18"
+        val received = setOf(0u, 16u, 17u, 19u, 20u)
+        val formatted = MissingPacketsReporter.formatMissingRangesString(received, maxPktId = 20u)
+        assertEquals("1-15;18", formatted)
+
+        val packets = MissingPacketsReporter.createReportPackets(
+            userId = 1u,
+            sessionId = 2u,
+            receivedPacketIds = received
+        )
+        assertEquals(1, packets.size)
+        val reportPkt = packets[0]
+        assertEquals(MessageType.RECEIVED_PACKETS_REPORT, reportPkt.msgType)
+        assertEquals(0u, reportPkt.pktId)
+
+        // Первые 2 байта в первом пакете — max_pkt_id (20) в Big-Endian
+        val unpackedMaxId = ByteBuffer.wrap(reportPkt.payload, 0, 2)
+            .order(ByteOrder.BIG_ENDIAN)
+            .short
+            .toUShort()
+            .toUInt()
+        assertEquals(20u, unpackedMaxId)
+
+        val missingStr = reportPkt.payload.copyOfRange(2, reportPkt.payload.size).decodeToString()
+        assertEquals("1-15;18", missingStr)
+
+        // Проверим разбивку на несколько пакетов при маленьком лимите maxPayloadSize (например, 10 байт)
+        // В 1-м пакете 2 байта под max_pkt_id и 8 байт под текст, во 2-м и далее — все 10 байт под текст.
+        val sparseReceived = setOf(0u, 2u, 4u, 6u, 8u, 10u, 12u, 14u, 16u) // пропущены: 1;3;5;7;9;11;13;15
+        val chunkedPackets = MissingPacketsReporter.createReportPackets(
+            userId = 1u,
+            sessionId = 0u,
+            receivedPacketIds = sparseReceived,
+            maxPayloadSize = 10
+        )
+        assertTrue("Отчет должен разбиться минимум на 2 пакета", chunkedPackets.size >= 2)
+        assertEquals(0u, chunkedPackets[0].pktId)
+        assertEquals(1u, chunkedPackets[1].pktId)
+
+        // Склеим обратно как это делает сервер (_index = 2 if pkt_id == 0 else 0)
+        val reconstructedItems = chunkedPackets.mapIndexed { idx, pkt ->
+            val startIdx = if (idx == 0) 2 else 0
+            pkt.payload.copyOfRange(startIdx, pkt.payload.size).decodeToString()
+        }.joinToString(";")
+        assertEquals("1;3;5;7;9;11;13;15", reconstructedItems)
+    }
+
+    @Test
+    fun markdownDictionaryDecompressionAndCompilerOutOfOrderTest() {
+        val dictFile = File("src/main/res/raw/markdown_response_dict.dict")
+        assertTrue("Файл словаря должен существовать", dictFile.exists())
+        val dictBytes = dictFile.readBytes()
+
+        val compressionHelper = CompressionHelper(dictBytes)
+        val compiler = ResponseCompiler(compressionHelper)
+        compiler.reset(newExpectedType = ExpectedResponseType.MARKDOWN)
+
+        val chunk0Text = "# Заголовок статьи\n\nПривет из **Minimal Wi-Fi over LoRa**! "
+        val chunk1Text = "Это второй чанк с [ссылкой](https://example.com) и списком:\n- Пункт 1\n- Пункт 2"
+
+        // Сожмем оба чанка со словарем точно так же, как сервер
+        val compressed0 = ZstdCompressCtx().use { ctx ->
+            ctx.setLevel(3)
+            ctx.loadDict(dictBytes)
+            ctx.setContentSize(false)
+            ctx.setChecksum(false)
+            ctx.setDictID(false)
+            ctx.compress(chunk0Text.encodeToByteArray())
+        }
+        val compressed1 = ZstdCompressCtx().use { ctx ->
+            ctx.setLevel(3)
+            ctx.loadDict(dictBytes)
+            ctx.setContentSize(false)
+            ctx.setChecksum(false)
+            ctx.setDictID(false)
+            ctx.compress(chunk1Text.encodeToByteArray())
+        }
+
+        val pkt0 = Packet(
+            userId = 1u,
+            msgType = MessageType.RESPONSE_SERVER,
+            sessionId = 0u,
+            flags = PacketFlags.FLAG_COMPRESSED,
+            pktId = 0u,
+            payload = compressed0
+        )
+        val pkt1Final = Packet(
+            userId = 1u,
+            msgType = MessageType.RESPONSE_SERVER,
+            sessionId = 0u,
+            flags = PacketFlags.FLAG_COMPRESSED or PacketFlags.FLAG_FINAL_PACKET,
+            pktId = 1u,
+            payload = compressed1
+        )
+
+        // Сначала приходит пакет #1 (не по порядку!)
+        compiler.addPacket(pkt1Final)
+        assertFalse(compiler.responseState.value.isFinal)
+        assertEquals(1u, compiler.responseState.value.countChunks)
+        assertEquals(2u, compiler.responseState.value.totalExpectedChunks)
+
+        // Проверим, что генератор отчетов видит пропуск пакета #0
+        val report = compiler.buildMissingPacketsReport(userId = 1u, sessionId = 0u)
+        assertEquals(1, report.size)
+        assertEquals("0", report[0].payload.copyOfRange(2, report[0].payload.size).decodeToString())
+
+        // Теперь доходит потерянный пакет #0
+        compiler.addPacket(pkt0)
+        assertTrue(compiler.responseState.value.isFinal)
+        assertEquals(
+            chunk0Text + chunk1Text,
+            compiler.responseState.value.responseBytes.decodeToString()
+        )
     }
 }
