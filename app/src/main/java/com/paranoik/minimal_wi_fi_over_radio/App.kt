@@ -36,6 +36,24 @@ class AppContainer(context: Context) {
     val savedDevicesRepository: SavedDevicesRepository by lazy {
         SavedDevicesRepository(appContext)
     }
+
+    /**
+     * Менеджер сканирования BLE-устройств по SERVICE_UUID.
+     */
+    val bleScannerManager: BleScannerManager by lazy {
+        BleScannerManager(appContext, applicationScope)
+    }
+
+    /**
+     * Менеджер управления активным BLE-подключением и очередью GATT-операций.
+     */
+    val bleConnectionManager: BleConnectionManager by lazy {
+        BleConnectionManager(
+            context = appContext,
+            scope = applicationScope,
+            savedDevicesRepository = savedDevicesRepository
+        )
+    }
 }
 
 
