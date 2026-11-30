@@ -132,8 +132,6 @@ fun SendCommandButton(
 @Composable
 @SuppressLint("MissingPermission")
 fun ControlMenu(device: BluetoothDevice, viewModel: DeviceViewModel = viewModel()) {
-    // Старый способ - продолжает собирать данные когда экран скрыт
-//    val connectionState by viewModel.connectionState.collectAsState()
     val deviceState by viewModel.deviceState.collectAsStateWithLifecycle()
     var commandText by remember { mutableStateOf("") }
 

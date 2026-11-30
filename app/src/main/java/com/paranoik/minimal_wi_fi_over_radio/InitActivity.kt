@@ -6,270 +6,501 @@ import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
-import android.util.Log
-import android.widget.LinearLayout
-import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.core.view.ViewCompat
-import androidx.core.view.WindowInsetsCompat
-import androidx.lifecycle.Lifecycle
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.BluetoothSearching
+import androidx.compose.material.icons.filled.Bluetooth
+import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.History
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedCard
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModelProvider
-import androidx.lifecycle.lifecycleScope
-import androidx.lifecycle.repeatOnLifecycle
-import com.paranoik.minimal_wi_fi_over_radio.databinding.ActivityInitBinding
-import kotlinx.coroutines.launch
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.paranoik.minimal_wi_fi_over_radio.ui.theme.MinimalWiFiOverRadioTheme
 
 class InitActivity : ComponentActivity() {
-//    private lateinit var binding: ActivityInitBinding
-    // Более явный вариант (при обращении к lateinit переменным, которые не были проинициализированы, может вернуться ошибка)
-    // В этом случае ошибка тоже вернется, однако она будет конкретнее
-    // В добавок можно управлять жизненным циклом этой переменной (обнулять ее в OnDestroy, чтобы не засорять память)
-    // Но не критично будто бы использовать lateinit, так как там ошибка тоже вполне понятная выскакивает
     private lateinit var viewModel: InitActivityViewModel
 
-    private val bluetoothEnableActivity = registerForActivityResult(
+    // Действие, которое нужно выполнить сразу после включения Bluetooth или выдачи разрешений
+    private var pendingBluetoothAction: (() -> Unit)? = null
+
+    private val bluetoothEnableLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == RESULT_OK) {
-            startScanning()
-            return@registerForActivityResult
+            pendingBluetoothAction?.invoke()
+            pendingBluetoothAction = null
+        } else {
+            Toast.makeText(
+                this,
+                "Для работы с ESP32 необходимо включить Bluetooth",
+                Toast.LENGTH_LONG
+            ).show()
         }
-
-        Toast.makeText(
-            this,
-            "Необходимо включить bluetooth для поиска устройства",
-            Toast.LENGTH_LONG
-        ).show()
     }
 
-    private val requiredPermissions: Array<String> = arrayOf(
-        Manifest.permission.BLUETOOTH_SCAN,
-        Manifest.permission.BLUETOOTH_CONNECT
-    )
+    private val requiredPermissions: Array<String>
+        get() = buildList {
+            add(Manifest.permission.BLUETOOTH_SCAN)
+            add(Manifest.permission.BLUETOOTH_CONNECT)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                add(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }.toTypedArray()
 
     private val requestPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { _ ->
-        val missingPermissions = getMissingPermissions()
-        val text = when {
-            missingPermissions.isEmpty() ->
-                "Все разрешения получены, Нажмите на кнопку еще раз"
-            else ->
-                "Были выданы не все разрешения, выдайте все, " +
-                        "чтобы приложение могло начать работать"
+        // Для BLE критичны именно BLUETOOTH_SCAN и BLUETOOTH_CONNECT
+        if (hasBlePermissions()) {
+            ensureBluetoothEnabledAndRun {
+                pendingBluetoothAction?.invoke()
+                pendingBluetoothAction = null
+            }
+        } else {
+            Toast.makeText(
+                this,
+                "Выдайте разрешения Bluetooth, чтобы приложение могло находить и подключать ESP32",
+                Toast.LENGTH_LONG
+            ).show()
         }
-
-        Toast.makeText(
-            this, text, Toast.LENGTH_LONG
-        ).show()
     }
 
-    private var _binding: ActivityInitBinding? = null
-    private val binding
-        get() = _binding ?: throw IllegalStateException("Binding for ActivityInitBinding must not be null")
-
-    // Для поиска устройств классического Bluetooth нужно использовать BroadcastReceiver
-//    private val receiver = object : BroadcastReceiver() {
-//
-//        @SuppressLint("MissingPermission")
-//        override fun onReceive(context: Context, intent: Intent) {
-//            val action: String? = intent.action
-//            if (action != BluetoothDevice.ACTION_FOUND) return
-//
-//            // Discovery has found a device. Get the BluetoothDevice
-//            // object and its info from the Intent.
-//            val device: BluetoothDevice? =
-//                intent.getParcelableExtra(
-//                    BluetoothDevice.EXTRA_DEVICE,
-////                    BluetoothDevice::class.java
-//                )
-//
-//            if (device == null) return
-//
-//            Log.i("BLUETOOTH", device.name + ": " + device.address)
-//            addBluetoothDeviceToUi(device.name, device.address, device.type)
-//        }
-//    }
-
     override fun onCreate(savedInstanceState: Bundle?) {
-        super. onCreate(savedInstanceState)
-        Log.i("!!!", "onCreate")
-        // Подход с помощью ViewBinding
-        _binding = ActivityInitBinding.inflate(layoutInflater)
-        setContentView(binding.root)
-        // setContentView(R.layout.activity_init)
-
+        super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        // Отступы, чтобы не было перекрытий
-        ViewCompat.setOnApplyWindowInsetsListener(findViewById(R.id.main)) { v, insets ->
-            val systemBars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
-            v.setPadding(systemBars.left, systemBars.top, systemBars.right, systemBars.bottom)
-            insets
-        }
 
         viewModel = ViewModelProvider(this)[InitActivityViewModel::class.java]
 
-        val uiStateFlow = viewModel.uiState
-        viewModel.initBluetooth()
+        setContent {
+            MinimalWiFiOverRadioTheme {
+                // Старый способ - продолжает собирать данные когда экран скрыт
+                // viewModel.isScanning.collectAsState()
+                // collectAsStateWithLifecycle продолжает получать обновления только в
+                // определенном состоянии жизненного цикла activity (по умолчанию State.STARTED)
+                // Отписывается, когда экран находится в любом другом состоянии (Resume, Destroy)
+                val isScanning by viewModel.isScanning.collectAsStateWithLifecycle()
+                val foundDevices by viewModel.foundDevices.collectAsStateWithLifecycle()
+                val savedDevices by viewModel.savedDevices.collectAsStateWithLifecycle()
 
-        lifecycleScope.launch {
-            repeatOnLifecycle(Lifecycle.State.STARTED) {
-                uiStateFlow.collect { uiState ->
-                    updateScanningButton()
-                    updateDeviceList(uiState.foundedBleDevices)
+                Scaffold(modifier = Modifier.fillMaxSize()) { innerPadding ->
+                    InitScreen(
+                        modifier = Modifier.padding(innerPadding),
+                        isScanning = isScanning,
+                        savedDevices = savedDevices,
+                        foundDevices = foundDevices,
+                        onToggleScan = {
+                            if (isScanning) {
+                                stopScanningSafely()
+                            } else {
+                                checkPermissionsAndRun { startScanningSafely() }
+                            }
+                        },
+                        onSelectSavedDevice = { savedDevice ->
+                            checkPermissionsAndRun {
+                                connectToSavedAndNavigate(savedDevice)
+                            }
+                        },
+                        onRemoveSavedDevice = { address ->
+                            viewModel.removeSavedDevice(address)
+                        },
+                        onSelectFoundDevice = { device ->
+                            checkPermissionsAndRun {
+                                connectToScannedAndNavigate(device)
+                            }
+                        }
+                    )
                 }
             }
         }
-
-        binding.testUI.setOnClickListener {
-            Toast
-                .makeText(this, "UI работает", Toast.LENGTH_SHORT)
-                .show()
-        }
-
-//        BroadcastReceiver нужно зарегистрироваться и применить нужные фильтры
-//        val filter = IntentFilter().apply {
-//            addAction(BluetoothDevice.ACTION_FOUND)
-//        }
-//        registerReceiver(
-//            receiver,
-//            filter,
-//            Context.RECEIVER_EXPORTED
-//        )
     }
 
-    @SuppressLint("MissingPermission") // Разрешения проверяются перед вызовом
-    private fun updateDeviceList(devices: List<BluetoothDevice>) {
-        // Очищаем контейнер перед перерисовкой
-        binding.devicesContainer.removeAllViews()
+    private fun hasBlePermissions(): Boolean {
+        val hasScan = checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN) ==
+                PackageManager.PERMISSION_GRANTED
+        val hasConnect = checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) ==
+                PackageManager.PERMISSION_GRANTED
+        return hasScan && hasConnect
+    }
 
-        if (devices.isEmpty()) {
-            val emptyView = TextView(this).apply {
-                text = "Устройства не найдены"
-                setPadding(16, 16, 16, 16)
-            }
-            binding.devicesContainer.addView(emptyView)
+    private fun getMissingPermissions(): Array<String> {
+        return requiredPermissions.filter { perm ->
+            checkSelfPermission(perm) != PackageManager.PERMISSION_GRANTED
+        }.toTypedArray()
+    }
+
+    /**
+     * Проверяет наличие разрешений и включенный Bluetooth, после чего выполняет action.
+     */
+    private fun checkPermissionsAndRun(action: () -> Unit) {
+        if (!hasBlePermissions()) {
+            pendingBluetoothAction = action
+            requestPermissionLauncher.launch(getMissingPermissions())
             return
         }
-
-        for (device in devices) {
-            val nameView = TextView(this).apply {
-                text = device.name ?: "Unknown Device"
-                textSize = 16f
-                setPadding(16, 8, 16, 0)
-            }
-
-            val addressView = TextView(this).apply {
-                text = device.address
-                textSize = 12f
-                setPadding(16, 0, 16, 16)
-            }
-
-            val layout = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL // Вертикально выглядит аккуратнее
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply {
-                    setMargins(16, 8, 16, 8)
-                }
-                setBackgroundResource(android.R.drawable.list_selector_background) // Эффект нажатия
-                isClickable = true
-                isFocusable = true
-
-                addView(nameView)
-                addView(addressView)
-
-                // Обработчик клика для будущего подключения
-                setOnClickListener {
-                    Toast.makeText(
-                        this@InitActivity,
-                        "Выбрано: ${device.name ?: device.address}",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                    viewModel.stopScanning()
-                    // Переключение Activity
-                    val intent = Intent(this@InitActivity, DeviceControlActivity::class.java).apply {
-                        putExtra("device", device)
-                    }
-                    startActivity(intent)
-                }
-            }
-
-            binding.devicesContainer.addView(layout)
-        }
+        ensureBluetoothEnabledAndRun(action)
     }
 
-    fun hasPermission(permission: String): Boolean {
-        return checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
-    }
-
-    fun getMissingPermissions(): Array<String> {
-        val missingPermissions: MutableList<String> = mutableListOf()
-
-        for (permission in requiredPermissions) {
-            if (!hasPermission(permission)) {
-                missingPermissions.add(permission)
-            }
-        }
-
-        return missingPermissions.toTypedArray()
-    }
-
-    fun updateScanningButton() {
-        with(binding) {
-            val isScanning = viewModel.isScanning()
-
-            startScanBLE.isEnabled = !isScanning
-
-            startScanBLE.text = when {
-                isScanning -> getString(R.string.scanning_buton)
-                else -> getString(R.string.start_scan_button)
-            }
-
-            // Есть Color ENUM, который предоставляет стандартная библиотека android.graphics (цвета имеют тип Int)
-            // А есть Color Enum от androidx.composable - там тип Color
-            val colorBtn = if (isScanning) android.graphics.Color.GRAY else android.graphics.Color.WHITE
-            startScanBLE.setTextColor(colorBtn)
-
-            startScanBLE.setOnClickListener { clickScanButton() }
-        }
-    }
-
-    fun clickScanButton() {
-        val missingPermissions = getMissingPermissions()
-        if (missingPermissions.isNotEmpty()) {
-            requestPermissionLauncher.launch(missingPermissions)
-            return
-        }
-
+    private fun ensureBluetoothEnabledAndRun(action: () -> Unit) {
         if (!viewModel.isBluetoothEnabled()) {
-            val intent = Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)
-            bluetoothEnableActivity.launch(intent)
+            pendingBluetoothAction = action
+            val enableBtIntent = Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)
+            bluetoothEnableLauncher.launch(enableBtIntent)
             return
         }
-
-        startScanning()
+        action()
     }
 
     @SuppressLint("MissingPermission")
-    fun startScanning() {
+    private fun startScanningSafely() {
         viewModel.startScanning()
     }
 
-    override fun onDestroy() {
-        super.onDestroy()
-        Log.d("InitActivity", "OnDestroy()")
-        _binding = null
-//        Удаляем BroadcastReceiver
-//        try {
-//            unregisterReceiver(receiver)
-//        } catch (e: Exception) {
-//            Log.e("InitActivity", "Error unregistering receiver", e)
-//        }
+    @SuppressLint("MissingPermission")
+    private fun stopScanningSafely() {
+        if (hasBlePermissions()) {
+            viewModel.stopScanning()
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun connectToScannedAndNavigate(device: BluetoothDevice) {
+        viewModel.connectToScannedDevice(device)
+        navigateToControlActivity(device)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun connectToSavedAndNavigate(savedDevice: SavedBleDevice) {
+        val device = viewModel.connectToSavedDevice(savedDevice)
+        if (device == null) {
+            Toast.makeText(
+                this,
+                "Не удалось получить устройство по адресу ${savedDevice.address}",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+        navigateToControlActivity(device)
+    }
+
+    private fun navigateToControlActivity(device: BluetoothDevice) {
+        val intent = Intent(this, DeviceControlActivity::class.java).apply {
+            putExtra("device", device)
+        }
+        startActivity(intent)
+    }
+}
+
+@Composable
+@SuppressLint("MissingPermission")
+fun InitScreen(
+    modifier: Modifier = Modifier,
+    isScanning: Boolean,
+    savedDevices: List<SavedBleDevice>,
+    foundDevices: List<BluetoothDevice>,
+    onToggleScan: () -> Unit,
+    onSelectSavedDevice: (SavedBleDevice) -> Unit,
+    onRemoveSavedDevice: (String) -> Unit,
+    onSelectFoundDevice: (BluetoothDevice) -> Unit
+) {
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .padding(horizontal = 20.dp, vertical = 16.dp)
+    ) {
+        // Заголовок экрана
+        Text(
+            text = "Minimal Wi-Fi over LoRa",
+            style = MaterialTheme.typography.headlineSmall,
+            fontWeight = FontWeight.Bold,
+            color = MaterialTheme.colorScheme.primary
+        )
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(
+            text = "Подключение к клиентскому устройству ESP32",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+
+        Spacer(modifier = Modifier.height(20.dp))
+
+        // Кнопка запуска / остановки BLE-сканирования
+        if (isScanning) {
+            OutlinedButton(
+                onClick = onToggleScan,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(60.dp),
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary)
+            ) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(18.dp),
+                    strokeWidth = 2.dp,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                Spacer(modifier = Modifier.width(12.dp))
+                Text(
+                    text = "Поиск устройств... (Нажмите, чтобы остановить)",
+                    fontWeight = FontWeight.Medium
+                )
+            }
+        } else {
+            Button(
+                onClick = onToggleScan,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(50.dp),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.BluetoothSearching,
+                    contentDescription = null,
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+                Text(
+                    text = "Найти устройства ESP32",
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(24.dp))
+
+        // Список сохраненных и найденных устройств
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            contentPadding = PaddingValues(bottom = 24.dp)
+        ) {
+            // Секция 1: Ранее подключенные устройства
+            if (savedDevices.isNotEmpty()) {
+                item {
+                    SectionHeader(title = "РАНЕЕ ПОДКЛЮЧЕННЫЕ")
+                }
+
+                items(
+                    items = savedDevices,
+                    key = { "saved_${it.address}" }
+                ) { saved ->
+                    SavedDeviceCard(
+                        device = saved,
+                        onClick = { onSelectSavedDevice(saved) },
+                        onDelete = { onRemoveSavedDevice(saved.address) }
+                    )
+                }
+
+                item {
+                    Spacer(modifier = Modifier.height(12.dp))
+                }
+            }
+
+            // Секция 2: Найденные в эфире устройства
+            item {
+                SectionHeader(title = "НАЙДЕННЫЕ В ЭФИРЕ")
+            }
+
+            if (foundDevices.isEmpty()) {
+                item {
+                    EmptyFoundDevicesPlaceholder(isScanning = isScanning)
+                }
+            } else {
+                items(
+                    items = foundDevices,
+                    key = { "found_${it.address}" }
+                ) { device ->
+                    val deviceName = runCatching { device.name }.getOrNull()
+                        ?.takeIf { it.isNotBlank() }
+                        ?: "ESP32 LoRa Node"
+
+                    FoundDeviceCard(
+                        name = deviceName,
+                        address = device.address,
+                        onClick = { onSelectFoundDevice(device) }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SectionHeader(title: String) {
+    Text(
+        text = title,
+        style = MaterialTheme.typography.labelMedium,
+        fontWeight = FontWeight.Bold,
+        color = MaterialTheme.colorScheme.primary,
+        modifier = Modifier.padding(vertical = 4.dp)
+    )
+}
+
+@Composable
+private fun SavedDeviceCard(
+    device: SavedBleDevice,
+    onClick: () -> Unit,
+    onDelete: () -> Unit
+) {
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(12.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
+        )
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                imageVector = Icons.Default.History,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(22.dp)
+            )
+            Spacer(modifier = Modifier.width(14.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = device.name,
+                    style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = device.address,
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            IconButton(onClick = onDelete) {
+                Icon(
+                    imageVector = Icons.Default.DeleteOutline,
+                    contentDescription = "Удалить из сохраненных",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun FoundDeviceCard(
+    name: String,
+    address: String,
+    onClick: () -> Unit
+) {
+    OutlinedCard(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                imageVector = Icons.Default.Bluetooth,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(22.dp)
+            )
+            Spacer(modifier = Modifier.width(14.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = name,
+                    style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = address,
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
+            ) {
+                Text(
+                    text = "Подключить",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun EmptyFoundDevicesPlaceholder(isScanning: Boolean) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 24.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = if (isScanning) {
+                "Сканирование радиоэфира BLE..."
+            } else {
+                "Устройства не найдены. Нажмите кнопку выше для поиска ESP32."
+            },
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
     }
 }

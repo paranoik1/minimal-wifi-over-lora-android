@@ -1,169 +1,78 @@
 package com.paranoik.minimal_wi_fi_over_radio
 
 import android.Manifest
-import android.annotation.SuppressLint
 import android.app.Application
-import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
-import android.bluetooth.BluetoothGatt
-import android.bluetooth.BluetoothGattCallback
-import android.bluetooth.BluetoothGattConnectionSettings
-import android.bluetooth.BluetoothManager
-import android.bluetooth.le.BluetoothLeScanner
-import android.bluetooth.le.ScanCallback
-import android.bluetooth.le.ScanFilter
-import android.bluetooth.le.ScanResult
-import android.bluetooth.le.ScanSettings
-import android.content.Context
-import android.content.Context.BLUETOOTH_SERVICE
-import android.content.Intent
-import android.os.Handler
-import android.os.Looper
-import android.os.ParcelUuid
-import android.util.Log
 import androidx.annotation.RequiresPermission
-import androidx.core.app.ActivityCompat.startActivityForResult
 import androidx.lifecycle.AndroidViewModel
-import androidx.lifecycle.ViewModel
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.asStateFlow
-import java.util.UUID
-import kotlin.uuid.toKotlinUuid
+import kotlinx.coroutines.flow.StateFlow
 
-
-// data class (аналог в питоне: dataclass)
-// Условие - в его первичном конструкторе (внутри круглых скобок) должна быть хотя бы одна переменная
-// Вторичный конструктор - определяется в теле класса с помощью constructor с моментальным вызовом первичного конструктора
-// через this(parameters)
-data class InitState(
-    private var isScanning: Boolean = false,
-    val foundedBleDevices: List<BluetoothDevice> = listOf()
-) {
-    fun getIsScanning(): Boolean {
-        return isScanning
-    }
-}
-
-// application нужен для получения нужного Context и при этом не запрашивать Activity Context
-// Передавать Activity Context в ViewModel является плохой практикой - при очистке Activity она очищает ресурсы
-// и если на context будет ссылаться viewmodel (если он сохранит ссылку на него), то мусорщик не сможет удалить Activity
-// И произойдет "утечка памяти", чтобы это ни было
-// Утечка памяти - ситуация, когда программа удерживает в памяти ссылки на объекты, которые уже не нужны
-// Из за чего сборщик мусора не может удалить объект с памяти
+/**
+ * ViewModel стартового экрана выбора и поиска клиентского устройства ESP32.
+ *
+ * Не хранит в себе низкоуровневых BLE-объектов, а делегирует всю работу
+ * синглтонам из AppContainer:
+ * - BleScannerManager (сканирование эфира по SERVICE_UUID)
+ * - SavedDevicesRepository (список ранее подключенных ESP32)
+ * - BleConnectionManager (инициация подключения к выбранному устройству)
+ */
 class InitActivityViewModel(application: Application) : AndroidViewModel(application) {
-    private var _uiState = MutableStateFlow(InitState())
-    val uiState = _uiState.asStateFlow()
-    private val handler = Handler(Looper.getMainLooper())
-    private var bluetoothManager: BluetoothManager? = null
-    private var bluetoothAdapter: BluetoothAdapter? = null
-    private val appContext = getApplication<Application>()
-    private val scanFilters: List<ScanFilter> = listOf(
-        ScanFilter.Builder()
-            .setServiceUuid(ParcelUuid(SERVICE_UUID))
-            .build()
-    )
 
-    private val scanSettings = ScanSettings.Builder()
-        .setPhy(ScanSettings.PHY_LE_ALL_SUPPORTED)
-        .setMatchMode(ScanSettings.CALLBACK_TYPE_FIRST_MATCH)
-        .build()
+    private val container = application.appContainer
+    private val scannerManager = container.bleScannerManager
+    private val savedDevicesRepo = container.savedDevicesRepository
+    private val connectionManager = container.bleConnectionManager
 
-    private val leScanCallback = object : ScanCallback() {
-        @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
-        override fun onScanResult(callbackType: Int, result: ScanResult) {
-            super.onScanResult(callbackType, result)
-            // Чтобы подписчик на состояние _uiState получал уведомление об изменении состояния,
-            // необходимо менять value, а не просто добавлять новый элемент в список
-//            _uiState.value.foundedBleDevices.add(result.device)
-            Log.d("BLE_SCAN", result.device.address);
-            val scanRecord = result.scanRecord ?: return
-            val device = result.device ?: return
-            // Иногда scanRecord.serviceUuids возвращают null, а не пустой список
-            if (scanRecord.serviceUuids == null) return
+    // Состояние активного сканирования
+    val isScanning: StateFlow<Boolean> = scannerManager.isScanning
 
-            val currentDevices = _uiState.value.foundedBleDevices
+    // Устройства, найденные в радиоэфире в ходе текущего сканирования
+    val foundDevices: StateFlow<List<BluetoothDevice>> = scannerManager.foundDevices
 
-            // Проверяем на дубликаты - BLE устройства "рекламируют" себя, отправляя много пакетов
-            if (currentDevices.any { device.address == it.address } ) {
-                Log.d(
-                    "BLE_SCAN",
-                    "Устройство уже в списке: ${device.name ?: "Unknown"} (${device.address})"
-                )
-                return
-            }
-
-            Log.i(
-                "BLE_SCAN",
-                "Новое устройство: ${device.name ?: "Unknown"} (${device.address})"
-            )
-
-            // + со списком аналогичен вызову add
-            val newFoundedBeDevices = currentDevices + device
-            _uiState.value = _uiState.value.copy(foundedBleDevices = newFoundedBeDevices)
-        }
-
-        @RequiresPermission(Manifest.permission.BLUETOOTH_SCAN)
-        override fun onScanFailed(errorCode: Int) {
-            super.onScanFailed(errorCode)
-            this@InitActivityViewModel.stopScanning()
-            Log.e("BLE_SCAN", "Ошибка при сканировании: $errorCode")
-        }
-    }
-
-    fun initBluetooth() {
-        if (bluetoothManager != null) {
-            return
-        }
-
-        bluetoothManager = appContext.getSystemService(BLUETOOTH_SERVICE) as BluetoothManager
-        bluetoothAdapter = bluetoothManager!!.adapter
-    }
+    // Ранее подключенные устройства из локального хранилища
+    val savedDevices: StateFlow<List<SavedBleDevice>> = savedDevicesRepo.savedDevices
 
     fun isBluetoothEnabled(): Boolean {
-        bluetoothAdapter?.let { return it.isEnabled }
-        return false
+        return scannerManager.isBluetoothEnabled()
     }
 
     @RequiresPermission(Manifest.permission.BLUETOOTH_SCAN)
     fun startScanning() {
-//        Для classic bluetooth
-//        val isSuccess = bluetoothManager!!.adapter.startDiscovery()
-//        if (!isSuccess) {
-//            Log.e("ViewModelBluetooth", "Failed to start discovery")
-//            return
-//        }
-
-        if (!isBluetoothEnabled())
-            throw RuntimeException("Bluetooth должен быть включен перед началом startScanning")
-
-        val bleScanner = bluetoothAdapter!!.bluetoothLeScanner
-        bleScanner?.let {
-            bleScanner.startScan(scanFilters, scanSettings, leScanCallback)
-            handler.postDelayed({ stopScanning() }, 5000)
-            // Необходимо менять value значение, чтобы StateFlow уведомлял
-            // "подписчиков" о том, что значение было обновлено
-            _uiState.value = _uiState.value.copy(isScanning = true, foundedBleDevices = listOf())
-        }
-    }
-
-    fun isScanning(): Boolean {
-        return _uiState.value.getIsScanning()
+        scannerManager.startScanning()
     }
 
     @RequiresPermission(Manifest.permission.BLUETOOTH_SCAN)
     fun stopScanning() {
-        val bleScanner = bluetoothAdapter!!.bluetoothLeScanner
-        bleScanner?.let {
-            bleScanner.stopScan(leScanCallback)
-        }
-        _uiState.value = _uiState.value.copy(isScanning = false)
+        scannerManager.stopScanning()
     }
 
-    @SuppressLint("EmptySuperCall")
-    @RequiresPermission(Manifest.permission.BLUETOOTH_SCAN)
-    override fun onCleared() {
-        super.onCleared()
-        stopScanning()
-        Log.i("ViewModel", "OnCleared")
+    /**
+     * Удаляет устройство из списка ранее сохраненных.
+     */
+    fun removeSavedDevice(address: String) {
+        savedDevicesRepo.removeDevice(address)
+    }
+
+    /**
+     * Вызывается при выборе устройства из списка найденных в эфире.
+     * Останавливает сканирование и запускает подключение в BleConnectionManager.
+     */
+    @RequiresPermission(allOf = [Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT])
+    fun connectToScannedDevice(device: BluetoothDevice) {
+        scannerManager.stopScanning()
+        connectionManager.connectToDevice(device)
+    }
+
+    /**
+     * Вызывается при выборе ранее сохраненного устройства.
+     * Получает BluetoothDevice напрямую по MAC-адресу без сканирования и запускает подключение.
+     * Возвращает BluetoothDevice, если адрес валиден, или null в случае ошибки.
+     */
+    @RequiresPermission(allOf = [Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT])
+    fun connectToSavedDevice(savedDevice: SavedBleDevice): BluetoothDevice? {
+        scannerManager.stopScanning()
+        val device = scannerManager.getDeviceByAddress(savedDevice.address) ?: return null
+        connectionManager.connectToDevice(device)
+        return device
     }
 }
