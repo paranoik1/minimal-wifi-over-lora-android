@@ -19,17 +19,10 @@ Android Application выступает пользовательским инте
 - **Динамическая настройка LoRa-модуля** — модальное окно для просмотра текущей конфигурации (`HELP`) и изменения параметров LoRa на ESP32 (`SF`, `BW`, `CR`, `LEVEL_AIR_RATE`, `POWER`, `FREQ`) по BLE с автоматической блокировкой настроек во время активного приёма данных.
 
 ## Галерея
-### Стартовый экран
 
-![Image](./readme/start_activity.jpg)
-
-### Экран ввода комманд
-
-![Image](./readme/control_activity.jpg)
-
-### Окно настроек LoRa
-
-![Image](./readme/lora_settings.jpg)
+| Стартовый экран | Экран ввода команд | Окно настроек LoRa |
+| :---: | :---: | :---: |
+| <img src="./readme/start_activity.jpg" width="250" alt="Стартовый экран" /> | <img src="./readme/control_activity.jpg" width="250" alt="Экран ввода команд" /> | <img src="./readme/lora_settings.jpg" width="250" alt="Окно настроек LoRa" /> |
 
 
 ## Архитектура приложения
