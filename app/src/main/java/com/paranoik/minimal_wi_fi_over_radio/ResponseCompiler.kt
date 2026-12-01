@@ -86,8 +86,7 @@ class ResponseCompiler(
     /**
      * Возвращает копию множества всех полученных pktId в текущей сессии.
      */
-    @Synchronized
-    fun getReceivedPacketIds(): Set<UInt> = receivedPacketIds.toSet()
+    private fun getReceivedPacketIds(): Set<UInt> = receivedPacketIds.toSet()
 
     /**
      * Формирует список пакетов RECEIVED_PACKETS_REPORT для отправки серверу.
@@ -103,7 +102,7 @@ class ResponseCompiler(
         return MissingPacketsReporter.createReportPackets(
             userId = userId,
             sessionId = sessionId,
-            receivedPacketIds = receivedPacketIds,
+            receivedPacketIds = getReceivedPacketIds(),
             maxPayloadSize = maxPayloadSize
         )
     }
