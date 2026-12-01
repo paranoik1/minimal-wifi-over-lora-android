@@ -69,6 +69,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.paranoik.minimal_wi_fi_over_radio.ui.theme.MinimalWiFiOverRadioTheme
+import dev.jeziellago.compose.markdowntext.MarkdownText
 
 class DeviceControlActivity : ComponentActivity() {
 
@@ -665,7 +666,9 @@ private fun ServerResponseSection(
     sessionState: LoraSessionState
 ) {
     val responseText = remember(sessionState.responseBytes) {
-        CharsetHelper.decode(sessionState.responseBytes)
+        if (sessionState.responseBytes.isNotEmpty())
+            CharsetHelper.decode(sessionState.responseBytes)
+        else ""
     }
     val scrollState = rememberScrollState()
 
@@ -737,15 +740,22 @@ private fun ServerResponseSection(
                             .verticalScroll(scrollState)
                             .padding(14.dp)
                     ) {
-                        Text(
-                            text = responseText,
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontFamily = if (sessionState.expectedResponseType == ExpectedResponseType.MARKDOWN) {
-                                FontFamily.Default
-                            } else {
-                                FontFamily.Monospace
-                            }
-                        )
+                        if (sessionState.expectedResponseType == ExpectedResponseType.MARKDOWN) {
+                            MarkdownText(
+                                markdown = responseText,
+                                modifier = Modifier.fillMaxWidth(),
+                                style = MaterialTheme.typography.bodyMedium.copy(
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            )
+                        } else {
+                            Text(
+                                text = responseText,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontFamily = FontFamily.Monospace,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
                     }
                 }
             }
@@ -800,15 +810,21 @@ private fun LoraSettingsDialog(
                 )
 
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    val isSfIncomplete = sf.isNotBlank() && sf.toIntOrNull() !in 7..12
                     OutlinedTextField(
                         value = sf,
-                        onValueChange = {
-                            val num = it.toIntOrNull()
-                            if (num == null)
-                                sf = ""
-                            else if (num in 7..12)
-                                sf = it
+                        onValueChange = { input ->
+                            // Разрешаем пустую строку, промежуточную '1' (для ввода 10, 11, 12) и числа 7..12
+                            if (input.isEmpty() || input == "1") {
+                                sf = input
+                            } else {
+                                val num = input.toIntOrNull()
+                                if (num != null && num in 7..12) {
+                                    sf = input
+                                }
+                            }
                         },
+                        isError = isSfIncomplete,
                         label = { Text("SF (7..12)") },
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
@@ -902,7 +918,7 @@ private fun LoraSettingsDialog(
         confirmButton = {
             Button(
                 onClick = { onApplySettings(currentInput) },
-                enabled = !isSending && currentInput.hasAnyValue
+                enabled = !isSending && currentInput.hasAnyValue && currentInput.isValid
             ) {
                 Text("Применить")
             }

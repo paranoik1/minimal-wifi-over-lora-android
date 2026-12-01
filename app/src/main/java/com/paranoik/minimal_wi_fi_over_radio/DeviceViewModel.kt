@@ -48,6 +48,23 @@ data class LoraSettingsInput(
                 levelAirRate.isNotBlank() ||
                 power.isNotBlank() ||
                 freq.isNotBlank()
+
+    /**
+     * Проверяет, что все заполненные поля имеют допустимые значения
+     * (например, если пользователь начал вводить SF = "1" для "10..12", но не дописал вторую цифру).
+     */
+    val isValid: Boolean
+        get() {
+            if (sf.isNotBlank()) {
+                val sfNum = sf.trim().toIntOrNull()
+                if (sfNum == null || sfNum !in 7..12) return false
+            }
+            if (cr.isNotBlank()) {
+                val crNum = cr.trim().toIntOrNull()
+                if (crNum == null || crNum !in 5..8) return false
+            }
+            return true
+        }
 }
 
 /**
