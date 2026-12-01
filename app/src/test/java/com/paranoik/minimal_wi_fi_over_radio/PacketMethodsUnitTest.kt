@@ -1,11 +1,14 @@
 package com.paranoik.minimal_wi_fi_over_radio
 
 import com.github.luben.zstd.ZstdCompressCtx
+import org.apache.commons.text.StringEscapeUtils
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import org.junit.Assert.*
 import org.junit.Test
+import java.nio.charset.Charset
+
 
 class PacketTests {
     @Test
@@ -140,7 +143,7 @@ class PacketTests {
             ctx.setContentSize(false)
             ctx.setChecksum(false)
             ctx.setDictID(false)
-            ctx.compress(chunk0Text.encodeToByteArray())
+            ctx.compress(CharsetHelper.encode(chunk0Text))
         }
         val compressed1 = ZstdCompressCtx().use { ctx ->
             ctx.setLevel(3)
@@ -148,7 +151,7 @@ class PacketTests {
             ctx.setContentSize(false)
             ctx.setChecksum(false)
             ctx.setDictID(false)
-            ctx.compress(chunk1Text.encodeToByteArray())
+            ctx.compress(CharsetHelper.encode(chunk1Text))
         }
 
         val pkt0 = Packet(
@@ -177,14 +180,24 @@ class PacketTests {
         // Проверим, что генератор отчетов видит пропуск пакета #0
         val report = compiler.buildMissingPacketsReport(userId = 1u, sessionId = 0u)
         assertEquals(1, report.size)
-        assertEquals("0", report[0].payload.copyOfRange(2, report[0].payload.size).decodeToString())
+        assertEquals("0", CharsetHelper.decode(report[0].payload.copyOfRange(2, report[0].payload.size)))
 
         // Теперь доходит потерянный пакет #0
         compiler.addPacket(pkt0)
         assertTrue(compiler.responseState.value.isFinal)
         assertEquals(
             chunk0Text + chunk1Text,
-            compiler.responseState.value.responseBytes.decodeToString()
+            CharsetHelper.decode(compiler.responseState.value.responseBytes)
         )
+    }
+
+    @Test
+    fun charsetHelperEncodeDecode() {
+        val firstText = "код − + в статье & lol '∑'"
+        val raw = CharsetHelper.encode(firstText)
+        // Проверим, что в конце массива нет лишних нулевых байтов (0x00) от буфера ByteBuffer
+        assertFalse("Массив не должен заканчиваться на 0x00", raw.last() == 0.toByte())
+        val text = CharsetHelper.decode(raw)
+        assertEquals(firstText, text)
     }
 }

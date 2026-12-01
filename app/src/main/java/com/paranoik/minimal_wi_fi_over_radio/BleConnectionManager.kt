@@ -91,7 +91,8 @@ class BleConnectionManager(
 ) {
     companion object {
         private const val TAG = "BLE_MANAGER"
-        private const val TARGET_MTU = 250
+        // 3 байта занимает ATT (Opcode и Attribute Handle) - нужен для ble
+        private const val TARGET_MTU = 253
         private const val GATT_OP_TIMEOUT_MS = 4_000L
         private const val STATUS_TIMEOUT = -1
     }

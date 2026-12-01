@@ -206,7 +206,7 @@ class InitActivity : ComponentActivity() {
     @SuppressLint("MissingPermission")
     private fun connectToScannedAndNavigate(device: BluetoothDevice) {
         viewModel.connectToScannedDevice(device)
-        navigateToControlActivity(device)
+        navigateToControlActivity()
     }
 
     @SuppressLint("MissingPermission")
@@ -220,13 +220,11 @@ class InitActivity : ComponentActivity() {
             ).show()
             return
         }
-        navigateToControlActivity(device)
+        navigateToControlActivity()
     }
 
-    private fun navigateToControlActivity(device: BluetoothDevice) {
-        val intent = Intent(this, DeviceControlActivity::class.java).apply {
-            putExtra("device", device)
-        }
+    private fun navigateToControlActivity() {
+        val intent = Intent(this, DeviceControlActivity::class.java)
         startActivity(intent)
     }
 }

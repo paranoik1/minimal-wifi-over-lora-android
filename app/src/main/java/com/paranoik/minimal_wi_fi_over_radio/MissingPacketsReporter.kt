@@ -116,7 +116,7 @@ object MissingPacketsReporter {
         var currentTextBytesSize = 0
 
         for (rangeItem in ranges) {
-            val itemBytesSize = rangeItem.encodeToByteArray().size
+            val itemBytesSize = CharsetHelper.encode(rangeItem).size
             val delimiterSize = if (currentItems.isEmpty()) 0 else DELIMITER_ITEMS.length
             // В первом пакете (pktId == 0) 2 байта заняты полем max_pkt_id
             val availableTextCapacity = if (currentReportPktId == 0u) {
@@ -168,7 +168,7 @@ object MissingPacketsReporter {
         maxPktIdHeader: ByteArray?,
         items: List<String>
     ): Packet {
-        val textBytes = items.joinToString(separator = DELIMITER_ITEMS).encodeToByteArray()
+        val textBytes = CharsetHelper.encode(items.joinToString(separator = DELIMITER_ITEMS))
         val payload = if (maxPktIdHeader != null) {
             maxPktIdHeader + textBytes
         } else {

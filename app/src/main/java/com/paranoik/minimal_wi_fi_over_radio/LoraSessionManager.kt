@@ -1,0 +1,516 @@
+package com.paranoik.minimal_wi_fi_over_radio
+
+import android.bluetooth.BluetoothGatt
+import android.util.Log
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.time.Duration.Companion.milliseconds
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+
+/**
+ * Этапы передачи данных в рамках одной LoRa-сессии.
+ */
+enum class SessionTransferStatus {
+    /** Сессия ожидает ввода команды от пользователя */
+    IDLE,
+
+    /** Запрос отправляется по BLE на клиентское устройство ESP32 */
+    BLE_SENDING,
+
+    /** Запрос передан на ESP32, ожидаем подтверждение (ACK_SERVER) от центрального сервера */
+    WAITING_ACK,
+
+    /** Получен ACK_SERVER от сервера, ожидаем поток пакетов RESPONSE_SERVER */
+    ACK_RECEIVED,
+
+    /** Идет активный прием и сборка пакетов (чанков) от сервера */
+    RECEIVING_PACKETS,
+
+    /** Все пакеты успешно получены и собраны, серверу отправлен FINISH_SESSION */
+    COMPLETED,
+
+    /** Произошла ошибка (ошибка BLE, таймаут ожидания ACK или ERROR_RESPONSE от сервера) */
+    ERROR;
+
+    /**
+     * Возвращает true, если сессия сейчас активно передает или принимает данные.
+     * Используется для блокировки кнопки настроек LoRa модуля во время обмена пакетами.
+     */
+    val isActiveTransfer: Boolean
+        get() = this == BLE_SENDING ||
+                this == WAITING_ACK ||
+                this == ACK_RECEIVED ||
+                this == RECEIVING_PACKETS
+}
+
+/**
+ * Полное состояние конкретной LoRa-сессии для отображения в UI (MVP, Браузере или Чате).
+ */
+data class LoraSessionState(
+    val sessionId: UInt = LoraSessionManager.DEFAULT_SESSION_ID,
+    val requestPayload: String = "",
+    val status: SessionTransferStatus = SessionTransferStatus.IDLE,
+    val expectedResponseType: ExpectedResponseType = ExpectedResponseType.TEXT,
+    val responseBytes: ByteArray = byteArrayOf(),
+    val receivedChunksCount: UInt = 0u,
+    val totalExpectedChunks: UInt? = null,
+    val ackRetryAttempt: Int = 0,
+    val errorMessage: String? = null
+)
+
+/**
+ * Внутренний контекст одной сессии (хранит свой ResponseCompiler, таймеры и хеши пакетов).
+ */
+private class SessionContext(
+    val sessionId: UInt,
+    compressionHelper: CompressionHelper
+) {
+    val compiler = ResponseCompiler(compressionHelper)
+    val sessionState = MutableStateFlow(LoraSessionState(sessionId = sessionId))
+    val receivedPacketHashes = mutableSetOf<Int>()
+
+    var lastRequestPacket: Packet? = null
+    var ackRetryJob: Job? = null
+    var reportTimerJob: Job? = null
+
+    fun cancelTimers() {
+        ackRetryJob?.cancel()
+        ackRetryJob = null
+        reportTimerJob?.cancel()
+        reportTimerJob = null
+    }
+}
+
+/**
+ * Менеджер управления LoRa-сессиями (до 16 параллельных сессий: session_id 0..15).
+ *
+ * Отвечает за:
+ * - Формирование и отправку запросов MSG_REQUEST через BleConnectionManager
+ * - Автоопределение типа ожидаемого ответа (TEXT, MARKDOWN, IMAGE) по payload запроса
+ * - Повторную отправку MSG_REQUEST по таймеру, если от сервера не пришел ACK_SERVER или первый пакет ответа
+ * - Прием входящих пакетов из BleConnectionManager и распределение их по сессиям (по полю pkt.sessionId)
+ * - Периодическую отправку отчетов RECEIVED_PACKETS_REPORT о пропущенных пакетах
+ * - Отправку FINISH_SESSION после полной сборки ответа
+ * - Вычисление общего флага isAnyTransferActive для блокировки настроек LoRa во время приема данных
+ */
+class LoraSessionManager(
+    private val bleConnectionManager: BleConnectionManager,
+    private val compressionHelper: CompressionHelper,
+    private val scope: CoroutineScope,
+    private val userId: UInt = DEFAULT_USER_ID
+) {
+    companion object {
+        private const val TAG = "LORA_SESSION_MGR"
+
+        const val DEFAULT_USER_ID: UInt = 1u
+        const val DEFAULT_SESSION_ID: UInt = 0u
+        const val MAX_SESSIONS: UInt = 16u
+
+        // Таймаут ожидания ACK_SERVER перед повторной отправкой MSG_REQUEST
+        private const val ACK_RETRY_INTERVAL_MS = 6_000L
+        private const val MAX_ACK_RETRIES = 3
+
+        // Интервал отправки отчетов RECEIVED_PACKETS_REPORT во время приема чанков
+        private const val REPORT_INTERVAL_MS = 10_000
+    }
+
+    private val sessions = ConcurrentHashMap<UInt, SessionContext>()
+
+    // Флаг: идет ли сейчас передача или приемка данных хотя бы в одной сессии
+    // Когда true — кнопка настроек LoRa модуля блокируется
+    private val _isAnyTransferActive = MutableStateFlow(false)
+    val isAnyTransferActive: StateFlow<Boolean> = _isAnyTransferActive.asStateFlow()
+
+    init {
+        // Создаем дефолтную сессию #0 (используется на главном экране MVP и для основной страницы Браузера)
+        getOrCreateSessionContext(DEFAULT_SESSION_ID)
+
+        // Подписываемся на поток входящих сырых пакетов из характеристики 0003
+        scope.launch {
+            bleConnectionManager.incomingRawPackets.collect { rawBytes ->
+                handleIncomingRawPacket(rawBytes)
+            }
+        }
+    }
+
+    private fun getOrCreateSessionContext(sessionId: UInt): SessionContext {
+        require(sessionId < MAX_SESSIONS) {
+            "sessionId должен быть в диапазоне 0..15, получено: $sessionId"
+        }
+        return sessions.getOrPut(sessionId) {
+            val ctx = SessionContext(sessionId, compressionHelper)
+            // Слушаем изменения ResponseCompiler этой сессии, чтобы синхронно обновлять LoraSessionState
+            scope.launch {
+                ctx.compiler.responseState.collect { compilerState ->
+                    onCompilerStateUpdated(ctx, compilerState)
+                }
+            }
+            ctx
+        }
+    }
+
+    /**
+     * Возвращает реактивный поток состояния для указанной сессии (по умолчанию sessionId = 0).
+     */
+    fun observeSessionState(sessionId: UInt = DEFAULT_SESSION_ID): StateFlow<LoraSessionState> {
+        return getOrCreateSessionContext(sessionId).sessionState.asStateFlow()
+    }
+
+    /**
+     * Выделяет свободный sessionId (от 1 до 15) для фоновых задач (например, загрузки картинок в Браузере).
+     */
+    fun allocateFreeSessionId(): UInt {
+        for (id in 1u until MAX_SESSIONS) {
+            val existing = sessions[id]
+            if (existing == null || !existing.sessionState.value.status.isActiveTransfer) {
+                return id
+            }
+        }
+        return 1u
+    }
+
+    /**
+     * Запускает новый запрос к серверу в указанной сессии.
+     *
+     * @param payloadText строка запроса (команда, URL страницы или "img=https://...")
+     * @param sessionId ID сессии (по умолчанию 0)
+     * @param overrideResponseType если передан — принудительно задает тип ожидаемого ответа,
+     *                             иначе тип определяется автоматически по payloadText
+     */
+    fun startRequest(
+        payloadText: String,
+        sessionId: UInt = DEFAULT_SESSION_ID,
+        overrideResponseType: ExpectedResponseType? = null
+    ) {
+        val trimmedPayload = payloadText.trim()
+        if (trimmedPayload.isEmpty()) return
+
+        val ctx = getOrCreateSessionContext(sessionId)
+        ctx.cancelTimers()
+        ctx.receivedPacketHashes.clear()
+
+        val expectedType = overrideResponseType
+            ?: ExpectedResponseType.detectFromPayload(trimmedPayload)
+        ctx.compiler.reset(newExpectedType = expectedType)
+
+        val payloadBytes = CharsetHelper.encode(trimmedPayload)
+        if (payloadBytes.size > PACKET_PAYLOAD_LENGTH) {
+            updateSessionState(ctx) {
+                it.copy(
+                    requestPayload = trimmedPayload,
+                    expectedResponseType = expectedType,
+                    status = SessionTransferStatus.ERROR,
+                    errorMessage = "Запрос слишком длинный (${payloadBytes.size} байт, макс. $PACKET_PAYLOAD_LENGTH)"
+                )
+            }
+            return
+        }
+
+        val requestPacket = Packet(
+            userId = userId,
+            msgType = MessageType.MSG_REQUEST,
+            sessionId = sessionId,
+            flags = 0u,
+            pktId = 0u,
+            payload = payloadBytes
+        )
+        ctx.lastRequestPacket = requestPacket
+
+        updateSessionState(ctx) {
+            LoraSessionState(
+                sessionId = sessionId,
+                requestPayload = trimmedPayload,
+                status = SessionTransferStatus.BLE_SENDING,
+                expectedResponseType = expectedType,
+                responseBytes = byteArrayOf(),
+                receivedChunksCount = 0u,
+                totalExpectedChunks = null,
+                ackRetryAttempt = 0,
+                errorMessage = null
+            )
+        }
+
+        sendRequestPacketToBle(ctx, requestPacket, attempt = 0)
+    }
+
+    /**
+     * Принудительно отменяет текущую активную сессию и останавливает ее таймеры.
+     */
+    fun cancelSession(sessionId: UInt = DEFAULT_SESSION_ID) {
+        val ctx = sessions[sessionId] ?: return
+        ctx.cancelTimers()
+        updateSessionState(ctx) {
+            it.copy(
+                status = SessionTransferStatus.IDLE,
+                ackRetryAttempt = 0
+            )
+        }
+    }
+
+    private fun sendRequestPacketToBle(
+        ctx: SessionContext,
+        requestPacket: Packet,
+        attempt: Int
+    ) {
+        bleConnectionManager.sendPacket(requestPacket) { gattStatus ->
+            if (gattStatus != BluetoothGatt.GATT_SUCCESS) {
+                Log.e(TAG, "Ошибка записи MSG_REQUEST по BLE: status=$gattStatus")
+                ctx.cancelTimers()
+                updateSessionState(ctx) {
+                    it.copy(
+                        status = SessionTransferStatus.ERROR,
+                        errorMessage = "Не удалось отправить запрос по BLE (код ошибки GATT: $gattStatus)"
+                    )
+                }
+                return@sendPacket
+            }
+
+            Log.i(TAG, "MSG_REQUEST отправлен на ESP32 (sessionId=${ctx.sessionId}, attempt=$attempt)")
+            updateSessionState(ctx) {
+                // Меняем статус на WAITING_ACK только если за время записи по BLE уже не пришел быстрый ответ
+                if (it.status == SessionTransferStatus.BLE_SENDING || it.status == SessionTransferStatus.WAITING_ACK) {
+                    it.copy(
+                        status = SessionTransferStatus.WAITING_ACK,
+                        ackRetryAttempt = attempt
+                    )
+                } else {
+                    it
+                }
+            }
+
+            if (attempt == 0) {
+                startAckRetryTimer(ctx, requestPacket)
+            }
+        }
+    }
+
+    /**
+     * Запускает таймер ожидания ACK_SERVER.
+     * Как описано в README: если клиент не получает ACK-пакет и не получает первые ответные пакеты,
+     * клиент дублирует запрос MSG_REQUEST.
+     */
+    private fun startAckRetryTimer(ctx: SessionContext, requestPacket: Packet) {
+        ctx.ackRetryJob?.cancel()
+        ctx.ackRetryJob = scope.launch {
+            var retry = 1
+            while (isActive && retry <= MAX_ACK_RETRIES) {
+                delay(ACK_RETRY_INTERVAL_MS.milliseconds)
+
+                val currentStatus = ctx.sessionState.value.status
+                if (currentStatus != SessionTransferStatus.WAITING_ACK) {
+                    // ACK или пакеты ответа уже получены — останавливаем таймер повторов
+                    return@launch
+                }
+
+                Log.w(
+                    TAG,
+                    "ACK от сервера не получен для сессии #${ctx.sessionId}. Повторная отправка MSG_REQUEST ($retry/$MAX_ACK_RETRIES)"
+                )
+                sendRequestPacketToBle(ctx, requestPacket, attempt = retry)
+                retry++
+            }
+
+            // Ждем еще один интервал после последней попытки
+            delay(ACK_RETRY_INTERVAL_MS.milliseconds)
+            if (ctx.sessionState.value.status == SessionTransferStatus.WAITING_ACK) {
+                ctx.cancelTimers()
+                updateSessionState(ctx) {
+                    it.copy(
+                        status = SessionTransferStatus.ERROR,
+                        errorMessage = "Сервер не ответил на запрос (не получен ACK после ${MAX_ACK_RETRIES + 1} попыток)"
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * Запускает периодическую отправку пакетов RECEIVED_PACKETS_REPORT для текущей сессии,
+     * чтобы сервер знал, какие пакеты нужно переотправить.
+     */
+    private fun startMissingPacketsReportTimer(ctx: SessionContext) {
+        if (ctx.reportTimerJob?.isActive == true) return
+
+        ctx.reportTimerJob = scope.launch {
+            while (isActive) {
+                delay(REPORT_INTERVAL_MS.milliseconds)
+
+                val currentState = ctx.sessionState.value
+                if (currentState.status != SessionTransferStatus.ACK_RECEIVED &&
+                    currentState.status != SessionTransferStatus.RECEIVING_PACKETS
+                ) {
+                    return@launch
+                }
+
+                if (ctx.compiler.responseState.value.isFinal) {
+                    return@launch
+                }
+
+                val reportPackets = ctx.compiler.buildMissingPacketsReport(
+                    userId = userId,
+                    sessionId = ctx.sessionId
+                )
+
+                if (reportPackets.isEmpty())
+                    continue
+
+                Log.i(
+                    TAG,
+                    "Отправка RECEIVED_PACKETS_REPORT для сессии #${ctx.sessionId}: ${reportPackets.size} пакет(ов)"
+                )
+
+                for (reportPkt in reportPackets) {
+                    bleConnectionManager.sendPacket(reportPkt)
+                }
+            }
+        }
+    }
+
+    private fun handleIncomingRawPacket(rawBytes: ByteArray) {
+        val packet = try {
+            Packet.fromBytes(rawBytes)
+        } catch (e: Exception) {
+            Log.e(TAG, "Ошибка парсинга входящего пакета (${rawBytes.size}B): ${e.message}")
+            return
+        }
+
+        if (packet.userId != userId) {
+            Log.d(TAG, "Отброшен пакет чужого пользователя: userId=${packet.userId} (наш userId=$userId)")
+            return
+
+        }
+
+        val ctx = getOrCreateSessionContext(packet.sessionId)
+
+        // Проверяем пакет на полный дубликат по его хешу
+        val pktHash = packet.hashCode()
+        synchronized(ctx.receivedPacketHashes) {
+            if (!ctx.receivedPacketHashes.add(pktHash)) {
+                Log.d(TAG, "Получен полный дубликат пакета $packet, отбрасываем")
+                return
+            }
+        }
+
+        when (packet.msgType) {
+            MessageType.ACK_SERVER -> {
+                Log.i(TAG, "Получен ACK_SERVER для сессии #${ctx.sessionId}")
+                ctx.ackRetryJob?.cancel()
+                ctx.ackRetryJob = null
+
+                updateSessionState(ctx) { current ->
+                    // Если мы еще не начали получать сами чанки, переводим статус в ACK_RECEIVED
+                    val nextStatus = if (current.status == SessionTransferStatus.RECEIVING_PACKETS ||
+                        current.status == SessionTransferStatus.COMPLETED
+                    ) {
+                        current.status
+                    } else {
+                        SessionTransferStatus.ACK_RECEIVED
+                    }
+                    current.copy(status = nextStatus, errorMessage = null)
+                }
+
+                startMissingPacketsReportTimer(ctx)
+            }
+
+            MessageType.RESPONSE_SERVER, MessageType.ERROR_RESPONSE -> {
+                Log.d(TAG, "Получен пакет для сессии #${ctx.sessionId}: $packet")
+                // Если ACK потерялся, но уже пошел поток RESPONSE_SERVER — останавливаем таймер повтора MSG_REQUEST
+                ctx.ackRetryJob?.cancel()
+                ctx.ackRetryJob = null
+
+                if (packet.msgType == MessageType.RESPONSE_SERVER) {
+                    startMissingPacketsReportTimer(ctx)
+                }
+
+                ctx.compiler.addPacket(packet)
+            }
+
+            else -> {
+                Log.w(TAG, "Получен пакет с неожиданным для клиента типом: ${packet.msgType}")
+            }
+        }
+    }
+
+    private fun onCompilerStateUpdated(ctx: SessionContext, compilerState: ResponseState) {
+        // Когда сборка еще не начата (reset) — не перезатираем статус BLE_SENDING / WAITING_ACK
+        if (compilerState.countChunks == 0u && compilerState.error == null && !compilerState.isFinal) {
+            return
+        }
+
+        when {
+            compilerState.error != null -> {
+                ctx.cancelTimers()
+                updateSessionState(ctx) {
+                    it.copy(
+                        status = SessionTransferStatus.ERROR,
+                        responseBytes = compilerState.responseBytes,
+                        receivedChunksCount = compilerState.countChunks,
+                        totalExpectedChunks = compilerState.totalExpectedChunks,
+                        errorMessage = compilerState.error
+                    )
+                }
+            }
+
+            compilerState.isFinal -> {
+                ctx.cancelTimers()
+                updateSessionState(ctx) {
+                    it.copy(
+                        status = SessionTransferStatus.COMPLETED,
+                        responseBytes = compilerState.responseBytes,
+                        receivedChunksCount = compilerState.countChunks,
+                        totalExpectedChunks = compilerState.totalExpectedChunks,
+                        errorMessage = null
+                    )
+                }
+                sendFinishSessionPacket(ctx.sessionId)
+            }
+
+            else -> {
+                updateSessionState(ctx) {
+                    it.copy(
+                        status = SessionTransferStatus.RECEIVING_PACKETS,
+                        responseBytes = compilerState.responseBytes,
+                        receivedChunksCount = compilerState.countChunks,
+                        totalExpectedChunks = compilerState.totalExpectedChunks,
+                        errorMessage = null
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * Отправляет серверу пакет FINISH_SESSION, чтобы сообщить, что все чанки получены.
+     */
+    private fun sendFinishSessionPacket(sessionId: UInt) {
+        val finishPacket = Packet(
+            userId = userId,
+            msgType = MessageType.FINISH_SESSION,
+            sessionId = sessionId,
+            flags = 0u,
+            pktId = 0u,
+            payload = byteArrayOf()
+        )
+        Log.i(TAG, "Все пакеты сессии #$sessionId собраны! Отправляем FINISH_SESSION серверу")
+        bleConnectionManager.sendPacket(finishPacket)
+    }
+
+    private fun updateSessionState(
+        ctx: SessionContext,
+        reducer: (LoraSessionState) -> LoraSessionState
+    ) {
+        ctx.sessionState.value = reducer(ctx.sessionState.value)
+        recalculateActiveTransferFlag()
+    }
+
+    private fun recalculateActiveTransferFlag() {
+        val anyActive = sessions.values.any { it.sessionState.value.status.isActiveTransfer }
+        _isAnyTransferActive.value = anyActive
+    }
+}

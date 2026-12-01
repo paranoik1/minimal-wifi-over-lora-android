@@ -122,7 +122,7 @@ class ResponseCompiler(
             }
             _responseState.value = _responseState.value.copy(
                 isFinal = true,
-                error = "Код ошибки: ${errorPayload.decodeToString()}"
+                error = "Код ошибки: ${CharsetHelper.decode(errorPayload)}"
             )
             return
         }

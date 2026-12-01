@@ -59,6 +59,9 @@ dependencies {
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.compose.material.icons.extended)
     implementation(libs.material)
+    implementation(libs.compose.markdown)
+    implementation("org.apache.commons:commons-text:1.15.0")
+
     testImplementation(libs.junit)
 
 //    testImplementation(libs.zstd.jni) {

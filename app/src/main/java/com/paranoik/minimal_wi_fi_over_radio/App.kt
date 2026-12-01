@@ -54,6 +54,17 @@ class AppContainer(context: Context) {
             savedDevicesRepository = savedDevicesRepository
         )
     }
+
+    /**
+     * Менеджер управления LoRa-сессиями, сборкой пакетов, таймерами ACK и RECEIVED_PACKETS_REPORT.
+     */
+    val loraSessionManager: LoraSessionManager by lazy {
+        LoraSessionManager(
+            bleConnectionManager = bleConnectionManager,
+            compressionHelper = compressionHelper,
+            scope = applicationScope
+        )
+    }
 }
 
 
