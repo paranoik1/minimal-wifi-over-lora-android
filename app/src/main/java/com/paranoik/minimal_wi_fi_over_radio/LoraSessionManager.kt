@@ -113,7 +113,7 @@ class LoraSessionManager(
         const val MAX_SESSIONS: UInt = 16u
 
         // Таймаут ожидания ACK_SERVER перед повторной отправкой MSG_REQUEST
-        private const val ACK_RETRY_INTERVAL_MS = 6_000L
+        private const val ACK_RETRY_INTERVAL_MS = 10_000L
         private const val MAX_ACK_RETRIES = 3
 
         // Интервал отправки отчетов RECEIVED_PACKETS_REPORT во время приема чанков

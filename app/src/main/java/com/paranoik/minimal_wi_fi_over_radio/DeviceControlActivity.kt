@@ -1,10 +1,9 @@
 package com.paranoik.minimal_wi_fi_over_radio
 
 import android.annotation.SuppressLint
-import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothProfile
-import android.os.Build
 import android.os.Bundle
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -670,6 +669,11 @@ private fun ServerResponseSection(
             CharsetHelper.decode(sessionState.responseBytes)
         else ""
     }
+    val sanitizedMarkdown = remember(responseText) {
+        if (responseText.isNotBlank() && sessionState.expectedResponseType == ExpectedResponseType.MARKDOWN) {
+            MarkdownSanitizer.sanitize(responseText).markdownText
+        } else ""
+    }
     val scrollState = rememberScrollState()
 
     OutlinedCard(
@@ -742,11 +746,14 @@ private fun ServerResponseSection(
                     ) {
                         if (sessionState.expectedResponseType == ExpectedResponseType.MARKDOWN) {
                             MarkdownText(
-                                markdown = responseText,
+                                markdown = sanitizedMarkdown,
                                 modifier = Modifier.fillMaxWidth(),
                                 style = MaterialTheme.typography.bodyMedium.copy(
                                     color = MaterialTheme.colorScheme.onSurface
-                                )
+                                ),
+                                onLinkClicked = {
+                                    Log.i("ControlActivity", "Link: $it")
+                                }
                             )
                         } else {
                             Text(

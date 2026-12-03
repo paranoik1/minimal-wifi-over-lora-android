@@ -7,9 +7,12 @@ import java.security.MessageDigest
 import kotlin.experimental.and
 
 
+const val MAGIC_BYTE_FIRST = 0x55.toByte()
+const val MAGIC_BYTE_SECOND = 0xAA.toByte()
 const val MAX_PACKET_SIZE = 230
-const val METADATA_PACKET_SIZE = 5
-const val PACKET_PAYLOAD_LENGTH = MAX_PACKET_SIZE - METADATA_PACKET_SIZE
+const val METADATA_PACKET_SIZE = 7
+const val BYTES_AFTER_PAYLOAD = 1
+const val PACKET_PAYLOAD_LENGTH = MAX_PACKET_SIZE - METADATA_PACKET_SIZE - BYTES_AFTER_PAYLOAD
 
 const val USER_ID_BITS = 4
 const val PACKET_ID_BITS = 2 * 8
@@ -80,13 +83,15 @@ class Packet(
         private const val CRC_POLY = 0x07
 
         fun fromBytes(packetRaw: ByteArray): Packet {
-            require(packetRaw.size >= METADATA_PACKET_SIZE + 1) {
+            require(packetRaw.size >= METADATA_PACKET_SIZE + BYTES_AFTER_PAYLOAD) {
                 "Недостаточно данных для чтения метаданных и CRC"
             }
 
             val buffer: ByteBuffer = ByteBuffer
                 .wrap(packetRaw)
                 .order(ByteOrder.BIG_ENDIAN)
+
+            buffer.getShort()
 
             val header = buffer.get().toUByte().toUInt()
             val sessionInfo = buffer.get().toUByte().toUInt()
@@ -175,7 +180,7 @@ class Packet(
         val sessionInfo = (sessionId shl 4) or flags
 
         return ByteBuffer
-            .allocate(METADATA_PACKET_SIZE + payload.size)
+            .allocate(METADATA_PACKET_SIZE - 2 + payload.size)
             .order(ByteOrder.BIG_ENDIAN)
             .put(header.toByte())
             .put(sessionInfo.toByte())
@@ -186,9 +191,10 @@ class Packet(
     }
 
     fun toBytes(): ByteArray {
+        val byteArray = byteArrayOf(MAGIC_BYTE_FIRST, MAGIC_BYTE_SECOND)
         val bytes = toBytesWithoutCrc()
         val crcRaw = crc!!.toByte()
-        return bytes + crcRaw
+        return byteArray + bytes + crcRaw
     }
 
     fun calculateCrc(): CRC {
