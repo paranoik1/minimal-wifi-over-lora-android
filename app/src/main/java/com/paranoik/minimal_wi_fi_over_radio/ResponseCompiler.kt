@@ -1,6 +1,6 @@
 package com.paranoik.minimal_wi_fi_over_radio
 
-import java.util.concurrent.ConcurrentHashMap
+import java.util.TreeMap
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
@@ -8,10 +8,38 @@ fun decryptPayload(payload: ByteArray): ByteArray {
     return payload
 }
 
+
+/**
+ * Слот одного пакета в ответе сервера.
+ * Позволяет отобразить ответ «как есть» — со всеми полученными чанками
+ * и визуальными заглушками на местах еще не дошедших пакетов.
+ */
+sealed interface ResponseChunkSlot {
+    val pktId: UInt
+
+    /**
+     * Пакет получен.
+     * В обычном режиме payload уже распакован, в режиме full-compressed — это сырой (сжатый) кусок.
+     */
+    data class Received(
+        override val pktId: UInt,
+        val payload: ByteArray
+    ) : ResponseChunkSlot
+
+    /** Пакет входит в известный диапазон, но еще не был получен */
+    data class Missing(
+        override val pktId: UInt
+    ) : ResponseChunkSlot
+}
+
 /**
  * Состояние сборки ответа сервера для конкретной сессии.
  *
- * @property responseBytes собранные по порядку (от 0 до waitNextPktId - 1) и распакованные байты ответа
+ * @property chunks слоты пакетов от 0 до последнего известного pktId (включая пропуски).
+ *                  Именно они являются единственным источником отображаемого контента.
+ * @property wholePayload распакованный целиком ответ. Заполняется только в режиме full-compressed
+ *                       и только когда все пакеты собраны (иначе отдельные куски недекодируемы).
+ * @property fullCompressed true, если сервер сжал весь ответ целиком (FLAG_RESPONSE_NEEDED_FULL_PAYLOAD_COMPRESSED)
  * @property isFinal true, если получен пакет с FLAG_FINAL_PACKET и все пакеты от 0 до finalPktId собраны без пропусков
  * @property error текст ошибки, если сервер прислал ERROR_RESPONSE или произошла ошибка распаковки
  * @property countChunks количество уникальных полученных пакетов (чанков)
@@ -19,7 +47,9 @@ fun decryptPayload(payload: ByteArray): ByteArray {
  * @property expectedResponseType тип ожидаемого ответа (TEXT, MARKDOWN, IMAGE)
  */
 data class ResponseState(
-    val responseBytes: ByteArray = byteArrayOf(),
+    val chunks: List<ResponseChunkSlot> = emptyList(),
+    val wholePayload: ByteArray? = null,
+    val fullCompressed: Boolean = false,
     val isFinal: Boolean = false,
     val error: String? = null,
     val countChunks: UInt = 0u,
@@ -30,33 +60,26 @@ data class ResponseState(
 class ResponseCompiler(
     private val compressionHelper: CompressionHelper
 ) {
+    companion object {
+        // Защита от битого/огромного pktId: не строим список слотов длиннее этого значения
+        private const val MAX_CHUNK_SLOTS = 4096u
+    }
+
     private val _responseState = MutableStateFlow(ResponseState())
     val responseState = _responseState.asStateFlow()
 
     private var waitResponseFullCompressed: Boolean = false
     private var expectedResponseType: ExpectedResponseType = ExpectedResponseType.TEXT
-    private var waitNextPktId: UInt = 0u
+
+    // Единственное хранилище принятых чанков: pktId -> байты.
+    // В обычном режиме — распакованные, в full-compressed — сырые (сжатые).
+    private val receivedChunks = TreeMap<UInt, ByteArray>()
 
     // ID финального пакета текущей сессии; null — финальный пакет еще не получен
     private var finalPktId: UInt? = null
 
-    // Буфер пакетов, которые пришли раньше своей очереди (pktId > waitNextPktId)
-    private val pendingChunks = ConcurrentHashMap<UInt, ByteArray>()
-
-    // Множество всех уникальных pktId, полученных в текущей сессии
-    private val receivedPacketIds = mutableSetOf<UInt>()
-
-    // Флаг: был ли весь собранный ответ хоть раз сжат (актуально для режима waitResponseFullCompressed)
-    private var isFullPayloadCompressed: Boolean = false
-
-    fun setWaitResponseFullCompressed(value: Boolean) {
-        waitResponseFullCompressed = value
-    }
-
-    fun setExpectedResponseType(type: ExpectedResponseType) {
-        expectedResponseType = type
-        _responseState.value = _responseState.value.copy(expectedResponseType = type)
-    }
+    // Был ли хотя бы один пакет сжат (нужно, чтобы понять, распаковывать ли wholePayload)
+    private var payloadWasCompressed: Boolean = false
 
     /**
      * Сбрасывает состояние сборщика для новой сессии / нового запроса.
@@ -68,25 +91,14 @@ class ResponseCompiler(
     ) {
         waitResponseFullCompressed = fullCompressed
         expectedResponseType = newExpectedType
-        waitNextPktId = 0u
         finalPktId = null
-        isFullPayloadCompressed = false
-        pendingChunks.clear()
-        receivedPacketIds.clear()
+        payloadWasCompressed = false
+        receivedChunks.clear()
         _responseState.value = ResponseState(
-            responseBytes = byteArrayOf(),
-            isFinal = false,
-            error = null,
-            countChunks = 0u,
-            totalExpectedChunks = null,
+            fullCompressed = fullCompressed,
             expectedResponseType = newExpectedType
         )
     }
-
-    /**
-     * Возвращает копию множества всех полученных pktId в текущей сессии.
-     */
-    private fun getReceivedPacketIds(): Set<UInt> = receivedPacketIds.toSet()
 
     /**
      * Формирует список пакетов RECEIVED_PACKETS_REPORT для отправки серверу.
@@ -102,7 +114,7 @@ class ResponseCompiler(
         return MissingPacketsReporter.createReportPackets(
             userId = userId,
             sessionId = sessionId,
-            receivedPacketIds = getReceivedPacketIds(),
+            receivedPacketIds = receivedChunks.keys.toSet(),
             maxPayloadSize = maxPayloadSize
         )
     }
@@ -126,14 +138,14 @@ class ResponseCompiler(
             return
         }
 
-        // Отсеиваем дубликаты по pktId
-        if (receivedPacketIds.contains(pkt.pktId)) {
+        // Дубликат по pktId — игнорируем
+        if (receivedChunks.containsKey(pkt.pktId)) {
             return
         }
 
         val isCompressed = (pkt.flags and PacketFlags.FLAG_COMPRESSED) == PacketFlags.FLAG_COMPRESSED
         if (isCompressed) {
-            isFullPayloadCompressed = true
+            payloadWasCompressed = true
         }
 
         // Распаковываем отдельный чанк, если не включен режим сжатия всего ответа целиком
@@ -150,60 +162,91 @@ class ResponseCompiler(
             rawPayload
         }
 
-        receivedPacketIds.add(pkt.pktId)
+        receivedChunks[pkt.pktId] = processedChunk
 
         if ((pkt.flags and PacketFlags.FLAG_FINAL_PACKET) == PacketFlags.FLAG_FINAL_PACKET) {
             finalPktId = pkt.pktId
         }
 
-        val currentCountChunks = receivedPacketIds.size.toUInt()
-        val totalExpected = finalPktId?.let { it + 1u }
+        publishState()
+    }
 
-        // Если пакет пришел не по порядку (есть пропуски перед ним) — сохраняем в буфер ожидания
-        if (pkt.pktId != waitNextPktId) {
-            pendingChunks[pkt.pktId] = processedChunk
-            _responseState.value = _responseState.value.copy(
-                countChunks = currentCountChunks,
-                totalExpectedChunks = totalExpected
-            )
-            return
-        }
+    /**
+     * Пересобирает публичное состояние из единственного источника истины — receivedChunks.
+     * Никаких указателей на «следующий пакет» и инкрементальной склейки байтов не нужно:
+     * порядок задается ключами TreeMap, а дырки вычисляются при построении слотов.
+     */
+    private fun publishState() {
+        val finalId = finalPktId
+        val receivedCount = receivedChunks.size.toUInt()
 
-        // Пакет совпал с ожидаемым waitNextPktId — присоединяем его и все последующие из буфера
-        var assembledBytes = _responseState.value.responseBytes + processedChunk
-        waitNextPktId++
+        val isFinal = finalId != null &&
+                receivedCount == finalId + 1u &&
+                receivedChunks.lastKeyOrNull() == finalId
 
-        while (pendingChunks.containsKey(waitNextPktId)) {
-            pendingChunks.remove(waitNextPktId)?.let { nextBytes ->
-                assembledBytes += nextBytes
-            }
-            waitNextPktId++
-        }
+        val totalExpected = finalId?.let { it + 1u }
+        val chunks = buildChunkSlots(finalId)
 
-        // Сессия полностью собрана тогда, когда известен finalPktId и мы непрерывно собрали все пакеты от 0 до finalPktId
-        val isFinal = finalPktId != null && waitNextPktId == (finalPktId!! + 1u)
+        var wholePayload: ByteArray? = null
+        var error: String? = null
 
-        // Если весь ответ был сжат целиком (FLAG_RESPONSE_NEEDED_FULL_PAYLOAD_COMPRESSED),
-        // распаковываем его один раз в самом конце
-        if (isFinal && waitResponseFullCompressed && isFullPayloadCompressed) {
-            assembledBytes = try {
-                compressionHelper.decompress(assembledBytes, expectedResponseType)
-            } catch (e: Exception) {
-                _responseState.value = _responseState.value.copy(
-                    isFinal = true,
-                    countChunks = currentCountChunks,
-                    totalExpectedChunks = totalExpected,
-                    error = "Ошибка распаковки полного ответа: ${e.message}"
+        if (isFinal && waitResponseFullCompressed && payloadWasCompressed) {
+            try {
+                wholePayload = compressionHelper.decompress(
+                    joinAllChunks(finalId),
+                    expectedResponseType
                 )
-                return
+            } catch (e: Exception) {
+                error = "Ошибка распаковки полного ответа: ${e.message}"
             }
         }
 
-        _responseState.value = _responseState.value.copy(
-            responseBytes = assembledBytes,
+        _responseState.value = ResponseState(
+            chunks = chunks,
+            wholePayload = wholePayload,
+            fullCompressed = waitResponseFullCompressed,
             isFinal = isFinal,
-            countChunks = currentCountChunks,
-            totalExpectedChunks = totalExpected
+            error = error,
+            countChunks = receivedCount,
+            totalExpectedChunks = totalExpected,
+            expectedResponseType = expectedResponseType
         )
     }
+
+    /**
+     * Строит слоты от 0 до последнего известного pktId: полученные — Received, дырки — Missing.
+     */
+    private fun buildChunkSlots(finalId: UInt?): List<ResponseChunkSlot> {
+        val maxKnownId = finalId
+            ?: receivedChunks.lastKeyOrNull()
+            ?: return emptyList()
+        val lastId = minOf(maxKnownId, MAX_CHUNK_SLOTS - 1u)
+
+        return (0u..lastId).map { id ->
+            val bytes = receivedChunks[id]
+            if (bytes != null) {
+                ResponseChunkSlot.Received(pktId = id, payload = bytes)
+            } else {
+                ResponseChunkSlot.Missing(pktId = id)
+            }
+        }
+    }
+
+    /**
+     * Склеивает сырые чанки по порядку (используется только для full-compressed режима).
+     */
+    private fun joinAllChunks(lastId: UInt): ByteArray {
+        val totalSize = (0u..lastId).sumOf { receivedChunks[it]?.size ?: 0 }
+        val result = ByteArray(totalSize)
+        var offset = 0
+        for (id in 0u..lastId) {
+            val bytes = receivedChunks[id] ?: continue
+            bytes.copyInto(result, offset)
+            offset += bytes.size
+        }
+        return result
+    }
+
+    private fun TreeMap<UInt, ByteArray>.lastKeyOrNull(): UInt? =
+        if (isEmpty()) null else lastKey()
 }

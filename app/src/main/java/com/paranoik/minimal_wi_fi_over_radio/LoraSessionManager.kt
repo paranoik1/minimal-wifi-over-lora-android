@@ -5,11 +5,15 @@ import android.util.Log
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.time.Duration.Companion.milliseconds
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
@@ -57,11 +61,16 @@ data class LoraSessionState(
     val requestPayload: String = "",
     val status: SessionTransferStatus = SessionTransferStatus.IDLE,
     val expectedResponseType: ExpectedResponseType = ExpectedResponseType.TEXT,
-    val responseBytes: ByteArray = byteArrayOf(),
-    val receivedChunksCount: UInt = 0u,
+    val chunks: List<ResponseChunkSlot> = emptyList(),
+    val wholePayload: ByteArray? = null,
+    val fullCompressed: Boolean = false,
+    val countChunks: UInt = 0u,
     val totalExpectedChunks: UInt? = null,
     val ackRetryAttempt: Int = 0,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    // Секундомер: старт запроса и момент завершения (COMPLETED/ERROR)
+    val startedAtMs: Long? = null,
+    val finishedAtMs: Long? = null
 )
 
 /**
@@ -116,8 +125,9 @@ class LoraSessionManager(
         private const val ACK_RETRY_INTERVAL_MS = 10_000L
         private const val MAX_ACK_RETRIES = 3
 
-        // Интервал отправки отчетов RECEIVED_PACKETS_REPORT во время приема чанков
-        private const val REPORT_INTERVAL_MS = 10_000
+        // Пауза в эфире, после которой отправляется RECEIVED_PACKETS_REPORT.
+        // Пока сервер шлет пакеты — отчеты не отправляются (не засоряем радиоэфир).
+        private const val REPORT_SILENCE_TIMEOUT_MS = 15_000L
     }
 
     private val sessions = ConcurrentHashMap<UInt, SessionContext>()
@@ -126,6 +136,24 @@ class LoraSessionManager(
     // Когда true — кнопка настроек LoRa модуля блокируется
     private val _isAnyTransferActive = MutableStateFlow(false)
     val isAnyTransferActive: StateFlow<Boolean> = _isAnyTransferActive.asStateFlow()
+
+    // Сессия, выбранная пользователем (ее прогресс показывается в уведомлении и на экране).
+    // В MVP это всегда #0, но в будущем Браузере сессией может стать загрузка конкретной картинки.
+    private val _selectedSessionId = MutableStateFlow(DEFAULT_SESSION_ID)
+    val selectedSessionId: StateFlow<UInt> = _selectedSessionId.asStateFlow()
+
+    /**
+     * Состояние выбранной пользователем сессии. При переключении selection автоматически
+     * переключается на StateFlow соответствующей сессии.
+     */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val selectedSessionState: StateFlow<LoraSessionState> = _selectedSessionId
+        .flatMapLatest { sessionId -> getOrCreateSessionContext(sessionId).sessionState }
+        .stateIn(
+            scope = scope,
+            started = SharingStarted.Eagerly,
+            initialValue = getOrCreateSessionContext(DEFAULT_SESSION_ID).sessionState.value
+        )
 
     init {
         // Создаем дефолтную сессию #0 (используется на главном экране MVP и для основной страницы Браузера)
@@ -163,6 +191,18 @@ class LoraSessionManager(
     }
 
     /**
+     * Выбирает сессию, прогресс которой отображается на экране и в уведомлении.
+     * В MVP это основная сессия #0; в будущем — сессия загрузки конкретной картинки.
+     */
+    fun selectSession(sessionId: UInt) {
+        require(sessionId < MAX_SESSIONS) {
+            "sessionId должен быть в диапазоне 0..15, получено: $sessionId"
+        }
+        getOrCreateSessionContext(sessionId)
+        _selectedSessionId.value = sessionId
+    }
+
+    /**
      * Выделяет свободный sessionId (от 1 до 15) для фоновых задач (например, загрузки картинок в Браузере).
      */
     fun allocateFreeSessionId(): UInt {
@@ -182,11 +222,14 @@ class LoraSessionManager(
      * @param sessionId ID сессии (по умолчанию 0)
      * @param overrideResponseType если передан — принудительно задает тип ожидаемого ответа,
      *                             иначе тип определяется автоматически по payloadText
+     * @param requestFullCompressed если true — просим сервер сжать весь ответ целиком
+     *                             (FLAG_RESPONSE_NEEDED_FULL_PAYLOAD_COMPRESSED)
      */
     fun startRequest(
         payloadText: String,
         sessionId: UInt = DEFAULT_SESSION_ID,
-        overrideResponseType: ExpectedResponseType? = null
+        overrideResponseType: ExpectedResponseType? = null,
+        requestFullCompressed: Boolean = false
     ) {
         val trimmedPayload = payloadText.trim()
         if (trimmedPayload.isEmpty()) return
@@ -197,7 +240,10 @@ class LoraSessionManager(
 
         val expectedType = overrideResponseType
             ?: ExpectedResponseType.detectFromPayload(trimmedPayload)
-        ctx.compiler.reset(newExpectedType = expectedType)
+        ctx.compiler.reset(
+            newExpectedType = expectedType,
+            fullCompressed = requestFullCompressed
+        )
 
         val payloadBytes = CharsetHelper.encode(trimmedPayload)
         if (payloadBytes.size > PACKET_PAYLOAD_LENGTH) {
@@ -205,6 +251,7 @@ class LoraSessionManager(
                 it.copy(
                     requestPayload = trimmedPayload,
                     expectedResponseType = expectedType,
+                    fullCompressed = requestFullCompressed,
                     status = SessionTransferStatus.ERROR,
                     errorMessage = "Запрос слишком длинный (${payloadBytes.size} байт, макс. $PACKET_PAYLOAD_LENGTH)"
                 )
@@ -212,11 +259,17 @@ class LoraSessionManager(
             return
         }
 
+        val requestFlags = if (requestFullCompressed) {
+            PacketFlags.FLAG_RESPONSE_NEEDED_FULL_PAYLOAD_COMPRESSED
+        } else {
+            0u
+        }
+
         val requestPacket = Packet(
             userId = userId,
             msgType = MessageType.MSG_REQUEST,
             sessionId = sessionId,
-            flags = 0u,
+            flags = requestFlags,
             pktId = 0u,
             payload = payloadBytes
         )
@@ -228,11 +281,12 @@ class LoraSessionManager(
                 requestPayload = trimmedPayload,
                 status = SessionTransferStatus.BLE_SENDING,
                 expectedResponseType = expectedType,
-                responseBytes = byteArrayOf(),
-                receivedChunksCount = 0u,
+                fullCompressed = requestFullCompressed,
                 totalExpectedChunks = null,
                 ackRetryAttempt = 0,
-                errorMessage = null
+                errorMessage = null,
+                startedAtMs = System.currentTimeMillis(),
+                finishedAtMs = null
             )
         }
 
@@ -331,15 +385,23 @@ class LoraSessionManager(
     }
 
     /**
-     * Запускает периодическую отправку пакетов RECEIVED_PACKETS_REPORT для текущей сессии,
-     * чтобы сервер знал, какие пакеты нужно переотправить.
+     * Watchdog отправки RECEIVED_PACKETS_REPORT.
+     *
+     * Отчет отправляется не по фиксированному расписанию, а только после «продолжительного молчания»
+     * сервера: каждый пришедший RESPONSE_SERVER перезапускает таймер. Если пакеты перестали приходить
+     * (сервер завершил отправку с потерями или застрял), через REPORT_SILENCE_TIMEOUT_MS уходит отчет
+     * со списком пропущенных пакетов. Если после отчета тишина продолжается — отчет повторяется.
      */
-    private fun startMissingPacketsReportTimer(ctx: SessionContext) {
-        if (ctx.reportTimerJob?.isActive == true) return
+    private fun resetMissingPacketsReportWatchdog(ctx: SessionContext) {
+        ctx.reportTimerJob?.cancel()
+        ctx.reportTimerJob = null
+
+        // Если ответ уже полностью собран — отчеты больше не нужны
+        if (ctx.compiler.responseState.value.isFinal) return
 
         ctx.reportTimerJob = scope.launch {
             while (isActive) {
-                delay(REPORT_INTERVAL_MS.milliseconds)
+                delay(REPORT_SILENCE_TIMEOUT_MS.milliseconds)
 
                 val currentState = ctx.sessionState.value
                 if (currentState.status != SessionTransferStatus.ACK_RECEIVED &&
@@ -362,7 +424,8 @@ class LoraSessionManager(
 
                 Log.i(
                     TAG,
-                    "Отправка RECEIVED_PACKETS_REPORT для сессии #${ctx.sessionId}: ${reportPackets.size} пакет(ов)"
+                    "Тишина ${REPORT_SILENCE_TIMEOUT_MS}мс. Отправка RECEIVED_PACKETS_REPORT " +
+                            "для сессии #${ctx.sessionId}: ${reportPackets.size} пакет(ов)"
                 )
 
                 for (reportPkt in reportPackets) {
@@ -415,7 +478,7 @@ class LoraSessionManager(
                     current.copy(status = nextStatus, errorMessage = null)
                 }
 
-                startMissingPacketsReportTimer(ctx)
+                resetMissingPacketsReportWatchdog(ctx)
             }
 
             MessageType.RESPONSE_SERVER, MessageType.ERROR_RESPONSE -> {
@@ -424,11 +487,12 @@ class LoraSessionManager(
                 ctx.ackRetryJob?.cancel()
                 ctx.ackRetryJob = null
 
-                if (packet.msgType == MessageType.RESPONSE_SERVER) {
-                    startMissingPacketsReportTimer(ctx)
-                }
-
                 ctx.compiler.addPacket(packet)
+
+                if (packet.msgType == MessageType.RESPONSE_SERVER) {
+                    // Каждый новый пакет откладывает отправку отчета: ждем паузу в эфире
+                    resetMissingPacketsReportWatchdog(ctx)
+                }
             }
 
             else -> {
@@ -449,8 +513,10 @@ class LoraSessionManager(
                 updateSessionState(ctx) {
                     it.copy(
                         status = SessionTransferStatus.ERROR,
-                        responseBytes = compilerState.responseBytes,
-                        receivedChunksCount = compilerState.countChunks,
+                        wholePayload = compilerState.wholePayload,
+                        fullCompressed = compilerState.fullCompressed,
+                        chunks = compilerState.chunks,
+                        countChunks = compilerState.countChunks,
                         totalExpectedChunks = compilerState.totalExpectedChunks,
                         errorMessage = compilerState.error
                     )
@@ -462,8 +528,10 @@ class LoraSessionManager(
                 updateSessionState(ctx) {
                     it.copy(
                         status = SessionTransferStatus.COMPLETED,
-                        responseBytes = compilerState.responseBytes,
-                        receivedChunksCount = compilerState.countChunks,
+                        wholePayload = compilerState.wholePayload,
+                        fullCompressed = compilerState.fullCompressed,
+                        chunks = compilerState.chunks,
+                        countChunks = compilerState.countChunks,
                         totalExpectedChunks = compilerState.totalExpectedChunks,
                         errorMessage = null
                     )
@@ -475,8 +543,10 @@ class LoraSessionManager(
                 updateSessionState(ctx) {
                     it.copy(
                         status = SessionTransferStatus.RECEIVING_PACKETS,
-                        responseBytes = compilerState.responseBytes,
-                        receivedChunksCount = compilerState.countChunks,
+                        wholePayload = compilerState.wholePayload,
+                        fullCompressed = compilerState.fullCompressed,
+                        chunks = compilerState.chunks,
+                        countChunks = compilerState.countChunks,
                         totalExpectedChunks = compilerState.totalExpectedChunks,
                         errorMessage = null
                     )
@@ -505,7 +575,16 @@ class LoraSessionManager(
         ctx: SessionContext,
         reducer: (LoraSessionState) -> LoraSessionState
     ) {
-        ctx.sessionState.value = reducer(ctx.sessionState.value)
+        var next = reducer(ctx.sessionState.value)
+
+        // Останавливаем секундомер один раз — при переходе в COMPLETED или ERROR
+        if (next.finishedAtMs == null &&
+            (next.status == SessionTransferStatus.COMPLETED || next.status == SessionTransferStatus.ERROR)
+        ) {
+            next = next.copy(finishedAtMs = System.currentTimeMillis())
+        }
+
+        ctx.sessionState.value = next
         recalculateActiveTransferFlag()
     }
 
@@ -513,4 +592,22 @@ class LoraSessionManager(
         val anyActive = sessions.values.any { it.sessionState.value.status.isActiveTransfer }
         _isAnyTransferActive.value = anyActive
     }
+}
+
+/**
+ * Короткое человекочитаемое описание прогресса сессии для уведомления и UI.
+ * Чистая функция без Android-зависимостей — удобно тестировать.
+ */
+fun LoraSessionState.progressSummary(): String = when (status) {
+    SessionTransferStatus.IDLE -> "Ожидание запроса"
+    SessionTransferStatus.BLE_SENDING -> "Отправка запроса..."
+    SessionTransferStatus.WAITING_ACK ->
+        if (ackRetryAttempt > 0) "Ожидаем ACK (повтор #$ackRetryAttempt)" else "Ожидаем ACK..."
+    SessionTransferStatus.ACK_RECEIVED -> "ACK получен, ждём пакеты"
+    SessionTransferStatus.RECEIVING_PACKETS ->
+        totalExpectedChunks?.let { "Пакеты: $countChunks / $it" }
+            ?: "Пакеты: $countChunks"
+    SessionTransferStatus.COMPLETED -> "Готово: $countChunks пакетов"
+    SessionTransferStatus.ERROR ->
+        errorMessage?.let { "Ошибка: ${it.take(60)}" } ?: "Ошибка передачи"
 }

@@ -92,9 +92,11 @@ class DeviceViewModel(application: Application) : AndroidViewModel(application) 
     // Уровень сигнала последнего принятого LoRa-пакета (приходит от ESP32 по таймеру в 0005)
     val lastRssi: StateFlow<Int?> = bleManager.lastRssi
 
-    // Состояние основной сессии (sessionId = 0) для отображения прогресса и собранных чанков
-    val sessionState: StateFlow<LoraSessionState> =
-        sessionManager.observeSessionState(LoraSessionManager.DEFAULT_SESSION_ID)
+    // Сессия, выбранная пользователем (в MVP — основная #0)
+    val selectedSessionId: StateFlow<UInt> = sessionManager.selectedSessionId
+
+    // Состояние выбранной сессии: прогресс приема и собранные чанки
+    val sessionState: StateFlow<LoraSessionState> = sessionManager.selectedSessionState
 
     // Флаг активной передачи/приема данных (когда true — кнопка настроек LoRa заблокирована)
     val isTransferActive: StateFlow<Boolean> = sessionManager.isAnyTransferActive
@@ -129,18 +131,29 @@ class DeviceViewModel(application: Application) : AndroidViewModel(application) 
      */
     @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
     fun disconnect() {
-        sessionManager.cancelSession(LoraSessionManager.DEFAULT_SESSION_ID)
+        sessionManager.cancelSession(sessionManager.selectedSessionId.value)
         bleManager.disconnect()
     }
 
     /**
-     * Отправляет введенную пользователем команду или URL страницы в основной сессии (sessionId = 0).
-     * Тип ожидаемого ответа (MARKDOWN для URL, TEXT для остальных команд) определяется автоматически.
+     * Выбирает сессию, прогресс которой показывается на экране и в уведомлении.
+     * В MVP используется основная сессия #0; в будущем — сессия загрузки картинки.
      */
-    fun sendCommand(commandOrUrl: String) {
+    fun selectSession(sessionId: UInt) {
+        sessionManager.selectSession(sessionId)
+    }
+
+    /**
+     * Отправляет введенную пользователем команду или URL страницы в выбранной сессии.
+     * Тип ожидаемого ответа (MARKDOWN для URL, TEXT для остальных команд) определяется автоматически.
+     *
+     * @param requestFullCompressed если true — просим сервер сжать весь ответ целиком
+     */
+    fun sendCommand(commandOrUrl: String, requestFullCompressed: Boolean = false) {
         sessionManager.startRequest(
             payloadText = commandOrUrl,
-            sessionId = LoraSessionManager.DEFAULT_SESSION_ID
+            sessionId = sessionManager.selectedSessionId.value,
+            requestFullCompressed = requestFullCompressed
         )
     }
 
@@ -148,7 +161,7 @@ class DeviceViewModel(application: Application) : AndroidViewModel(application) 
      * Отменяет текущую активную сессию ожидания/приема пакетов.
      */
     fun cancelCurrentTransfer() {
-        sessionManager.cancelSession(LoraSessionManager.DEFAULT_SESSION_ID)
+        sessionManager.cancelSession(sessionManager.selectedSessionId.value)
     }
 
     /**

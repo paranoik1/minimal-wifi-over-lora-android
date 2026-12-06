@@ -13,11 +13,13 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
@@ -31,13 +33,17 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Cancel
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SignalCellularAlt
+import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -55,20 +61,26 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.modifier.modifierLocalConsumer
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.paranoik.minimal_wi_fi_over_radio.ui.theme.MinimalWiFiOverRadioTheme
 import dev.jeziellago.compose.markdowntext.MarkdownText
+import java.util.Locale
+import kotlinx.coroutines.delay
 
 class DeviceControlActivity : ComponentActivity() {
 
@@ -116,8 +128,8 @@ class DeviceControlActivity : ComponentActivity() {
                         onReconnect = {
                             viewModel.reconnect()
                         },
-                        onSendCommand = { commandText ->
-                            viewModel.sendCommand(commandText)
+                        onSendCommand = { commandText, requestFullCompressed ->
+                            viewModel.sendCommand(commandText, requestFullCompressed)
                         },
                         onCancelTransfer = {
                             viewModel.cancelCurrentTransfer()
@@ -149,12 +161,13 @@ fun DeviceControlScreen(
     isSendingLoraConfig: Boolean,
     onNavigateBack: () -> Unit,
     onReconnect: () -> Unit,
-    onSendCommand: (String) -> Unit,
+    onSendCommand: (String, Boolean) -> Unit,
     onCancelTransfer: () -> Unit,
     onRequestLoraHelp: () -> Unit,
     onApplyLoraSettings: (LoraSettingsInput) -> Unit
 ) {
     var showSettingsDialog by rememberSaveable { mutableStateOf(false) }
+    var isResponseMaximized by rememberSaveable { mutableStateOf(false) }
     val isGattReady = connectionState == BluetoothProfile.STATE_CONNECTED &&
             gattPrepState is GattPreparationState.Ready
 
@@ -213,8 +226,33 @@ fun DeviceControlScreen(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f),
-            sessionState = sessionState
+            sessionState = sessionState,
+            isMaximized = false,
+            onToggleMaximize = { isResponseMaximized = true }
         )
+    }
+
+    // Полноэкранный просмотр ответа сервера (кнопка Maximize в шапке панели)
+    if (isResponseMaximized) {
+        Dialog(
+            onDismissRequest = { isResponseMaximized = false },
+            properties = DialogProperties(
+                usePlatformDefaultWidth = false,
+                decorFitsSystemWindows = false
+            )
+        ) {
+            Surface(modifier = Modifier.fillMaxSize()) {
+                ServerResponseSection(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .safeDrawingPadding()
+                        .padding(12.dp),
+                    sessionState = sessionState,
+                    isMaximized = true,
+                    onToggleMaximize = { isResponseMaximized = false }
+                )
+            }
+        }
     }
 
     // Модальное окно настроек LoRa модуля
@@ -461,10 +499,11 @@ private fun DisconnectedOrErrorCard(
 @Composable
 private fun CommandInputCard(
     isTransferActive: Boolean,
-    onSendCommand: (String) -> Unit,
+    onSendCommand: (String, Boolean) -> Unit,
     onCancelTransfer: () -> Unit
 ) {
     var inputText by rememberSaveable { mutableStateOf("") }
+    var requestFullCompressed by rememberSaveable { mutableStateOf(false) }
 
     // Автоматически определяем ожидаемый тип ответа по тому, что вводит пользователь
     val previewResponseType = remember(inputText) {
@@ -491,6 +530,33 @@ private fun CommandInputCard(
                 singleLine = true,
                 shape = RoundedCornerShape(10.dp)
             )
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            // Опция запроса FULL_COMPRESSED_RESPONSE:
+            // сервер сожмет весь ответ целиком перед нарезкой на чанки
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Checkbox(
+                    checked = requestFullCompressed,
+                    onCheckedChange = { requestFullCompressed = it },
+                    enabled = !isTransferActive
+                )
+                Column {
+                    Text(
+                        text = "Full compressed response",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Text(
+                        text = "Сжать весь ответ целиком перед отправкой чанками",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
 
             Spacer(modifier = Modifier.height(8.dp))
 
@@ -534,7 +600,7 @@ private fun CommandInputCard(
                 } else {
                     Button(
                         onClick = {
-                            onSendCommand(inputText)
+                            onSendCommand(inputText, requestFullCompressed)
                         },
                         enabled = inputText.isNotBlank(),
                         shape = RoundedCornerShape(10.dp)
@@ -553,6 +619,43 @@ private fun CommandInputCard(
     }
 }
 
+/**
+ * Секундомер сессии: тикает раз в секунду, пока идет передача/прием,
+ * и замирает после COMPLETED/ERROR (finishedAtMs выставляется менеджером сессий).
+ */
+@Composable
+private fun rememberSessionElapsedMs(state: LoraSessionState): Long? {
+    val startedAt = state.startedAtMs ?: return null
+    val finishedAt = state.finishedAtMs
+    if (finishedAt != null) {
+        return (finishedAt - startedAt).coerceAtLeast(0)
+    }
+
+    if (!state.status.isActiveTransfer) {
+        return (System.currentTimeMillis() - startedAt).coerceAtLeast(0)
+    }
+
+    val elapsedMs by produceState(
+        initialValue = (System.currentTimeMillis() - startedAt).coerceAtLeast(0),
+        key1 = startedAt,
+        key2 = state.status
+    ) {
+        while (true) {
+            value = (System.currentTimeMillis() - startedAt).coerceAtLeast(0)
+            delay(1_000)
+        }
+    }
+    return elapsedMs
+}
+
+/** Форматирует прошедшее время как mm:ss */
+internal fun formatElapsedTime(elapsedMs: Long): String {
+    val totalSeconds = elapsedMs.coerceAtLeast(0) / 1_000
+    val minutes = totalSeconds / 60
+    val seconds = totalSeconds % 60
+    return String.format(Locale.US, "%02d:%02d", minutes, seconds)
+}
+
 @Composable
 private fun SessionProgressBanner(sessionState: LoraSessionState) {
     val statusText = when (sessionState.status) {
@@ -569,13 +672,13 @@ private fun SessionProgressBanner(sessionState: LoraSessionState) {
         SessionTransferStatus.RECEIVING_PACKETS -> {
             val total = sessionState.totalExpectedChunks
             if (total != null) {
-                "Получаем пакеты: ${sessionState.receivedChunksCount} из $total"
+                "Получаем пакеты: ${sessionState.countChunks} из $total"
             } else {
-                "Получаем пакеты: получено ${sessionState.receivedChunksCount} чанков"
+                "Получаем пакеты: получено ${sessionState.countChunks} чанков"
             }
         }
         SessionTransferStatus.COMPLETED -> {
-            "Прием завершен • Получено пакетов: ${sessionState.receivedChunksCount}"
+            "Прием завершен • Получено пакетов: ${sessionState.countChunks}"
         }
         SessionTransferStatus.ERROR -> {
             sessionState.errorMessage ?: "Ошибка во время выполнения запроса"
@@ -646,7 +749,7 @@ private fun SessionProgressBanner(sessionState: LoraSessionState) {
                 val total = sessionState.totalExpectedChunks
                 if (total != null && total > 0u) {
                     val progress =
-                        (sessionState.receivedChunksCount.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+                        (sessionState.countChunks.toFloat() / total.toFloat()).coerceIn(0f, 1f)
                     LinearProgressIndicator(
                         progress = { progress },
                         modifier = Modifier.fillMaxWidth()
@@ -662,16 +765,48 @@ private fun SessionProgressBanner(sessionState: LoraSessionState) {
 @Composable
 private fun ServerResponseSection(
     modifier: Modifier = Modifier,
-    sessionState: LoraSessionState
+    sessionState: LoraSessionState,
+    isMaximized: Boolean,
+    onToggleMaximize: () -> Unit
 ) {
-    val responseText = remember(sessionState.responseBytes) {
-        if (sessionState.responseBytes.isNotEmpty())
-            CharsetHelper.decode(sessionState.responseBytes)
-        else ""
+    // Контент ответа:
+    // - wholePayload != null => сервер сжал ответ целиком, и он уже полностью распакован
+    // - fullCompressed без wholePayload => отдельные сжатые куски недекодируемы, ждём полную сборку
+    // - иначе собираем из слотов, подставляя заглушки на местах неполученных пакетов
+    val displayText = remember(sessionState.chunks, sessionState.wholePayload, sessionState.fullCompressed) {
+        when {
+            sessionState.wholePayload != null -> CharsetHelper.decode(sessionState.wholePayload)
+            sessionState.fullCompressed -> ""
+            else -> buildString {
+                for (slot in sessionState.chunks) {
+                    when (slot) {
+                        is ResponseChunkSlot.Received -> append(CharsetHelper.decode(slot.payload))
+                        is ResponseChunkSlot.Missing ->
+                            append("\n\n─── ⏳ пакет #${slot.pktId} не получен ───\n\n")
+                    }
+                }
+            }
+        }
     }
-    val sanitizedMarkdown = remember(responseText) {
-        if (responseText.isNotBlank() && sessionState.expectedResponseType == ExpectedResponseType.MARKDOWN) {
-            MarkdownSanitizer.sanitize(responseText).markdownText
+
+    // Если мы ожидаем от сервера полностью сжатый ответ (а не отдельно каждый чанк), то нет смысла считать missingChunksCount,
+    // Так как эта переменная служит лишь для отображения статистики в Surface (в шапке секции с ответом от сервера)
+    val missingChunksCount = remember(sessionState.chunks, sessionState.fullCompressed) {
+        if (sessionState.fullCompressed) {
+            0
+        } else {
+            sessionState.chunks.count { it is ResponseChunkSlot.Missing }
+        }
+    }
+
+    val receivedBytesCount = remember(sessionState.chunks, sessionState.wholePayload) {
+        sessionState.wholePayload?.size
+            ?: sessionState.chunks.sumOf { (it as? ResponseChunkSlot.Received)?.payload?.size ?: 0 }
+    }
+
+    val sanitizedMarkdown = remember(displayText, sessionState.expectedResponseType) {
+        if (displayText.isNotBlank() && sessionState.expectedResponseType == ExpectedResponseType.MARKDOWN) {
+            MarkdownSanitizer.sanitize(displayText).markdownText
         } else ""
     }
     val scrollState = rememberScrollState()
@@ -690,48 +825,106 @@ private fun ServerResponseSection(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text(
-                    text = "ОТВЕТ СЕРВЕРА",
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.primary
-                )
-
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Surface(
-                        shape = RoundedCornerShape(6.dp),
-                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
-                    ) {
+                Column {
+                    Text(
+                        text = "ОТВЕТ СЕРВЕРА",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    val elapsedMs = rememberSessionElapsedMs(sessionState)
+                    if (elapsedMs != null) {
                         Text(
-                            text = sessionState.expectedResponseType.displayName,
+                            text = "⏱ ${formatElapsedTime(elapsedMs)}",
                             style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
+                }
+
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column {
+                        if (missingChunksCount > 0) {
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = MaterialTheme.colorScheme.errorContainer
+                            ) {
+                                Text(
+                                    text = "Пропуски: $missingChunksCount",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
+                        ) {
+                            Text(
+                                text = sessionState.expectedResponseType.displayName,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = "${sessionState.responseBytes.size} Б",
+                        text = "$receivedBytesCount Б",
                         style = MaterialTheme.typography.labelSmall,
                         fontFamily = FontFamily.Monospace,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    IconButton(
+                        onClick = onToggleMaximize,
+                        modifier = Modifier.size(36.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (isMaximized) {
+                                Icons.Default.FullscreenExit
+                            } else {
+                                Icons.Default.Fullscreen
+                            },
+                            contentDescription = if (isMaximized) {
+                                "Свернуть ответ"
+                            } else {
+                                "Развернуть ответ на весь экран"
+                            },
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    }
                 }
             }
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
             // Тело ответа с поддержкой прокрутки и выделения текста
-            if (responseText.isEmpty()) {
+            if (displayText.isEmpty()) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(16.dp),
                     contentAlignment = Alignment.Center
                 ) {
+                    val emptyText = when {
+                        sessionState.fullCompressed && sessionState.wholePayload == null &&
+                                sessionState.chunks.isNotEmpty() -> {
+                            val total = sessionState.totalExpectedChunks
+                            "Ответ сжат целиком. Получено ${sessionState.countChunks}" +
+                                    (total?.let { " из $it" } ?: "") +
+                                    " пакетов — содержимое появится после полной сборки"
+                        }
+                        else -> "Здесь будут отображаться полученные пакеты (чанки) от сервера"
+                    }
                     Text(
-                        text = "Здесь будут отображаться полученные пакеты (чанки) от сервера",
+                        text = emptyText,
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -757,7 +950,7 @@ private fun ServerResponseSection(
                             )
                         } else {
                             Text(
-                                text = responseText,
+                                text = displayText,
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontFamily = FontFamily.Monospace,
                                 color = MaterialTheme.colorScheme.onSurface

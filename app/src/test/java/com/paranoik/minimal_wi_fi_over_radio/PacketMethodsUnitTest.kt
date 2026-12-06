@@ -123,7 +123,7 @@ class PacketTests {
 
     @Test
     fun markdownDictionaryDecompressionAndCompilerOutOfOrderTest() {
-        val dictFile = File("src/main/res/raw/markdown_response_dict.dict")
+        val dictFile = File("src/main/res/raw/markdown.zdict")
         assertTrue("Файл словаря должен существовать", dictFile.exists())
         val dictBytes = dictFile.readBytes()
 
@@ -183,10 +183,10 @@ class PacketTests {
         // Теперь доходит потерянный пакет #0
         compiler.addPacket(pkt0)
         assertTrue(compiler.responseState.value.isFinal)
-        assertEquals(
-            chunk0Text + chunk1Text,
-            CharsetHelper.decode(compiler.responseState.value.responseBytes)
-        )
+        val assembledText = compiler.responseState.value.chunks
+            .filterIsInstance<ResponseChunkSlot.Received>()
+            .joinToString(separator = "") { CharsetHelper.decode(it.payload) }
+        assertEquals(chunk0Text + chunk1Text, assembledText)
     }
 
     @Test

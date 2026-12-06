@@ -9,7 +9,7 @@ package com.paranoik.minimal_wi_fi_over_radio
  */
 enum class ExpectedResponseType(val displayName: String) {
     TEXT("Текст"),
-    MARKDOWN("Markdown (Веб-страница)"),
+    MARKDOWN("Markdown"),
     IMAGE("Изображение");
 
     companion object {

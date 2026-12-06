@@ -22,7 +22,7 @@ class CompressionHelper(
          */
         fun fromContext(context: Context): CompressionHelper {
             val dictBytes = context.resources
-                .openRawResource(R.raw.markdown_response_dict)
+                .openRawResource(R.raw.markdown)
                 .use { it.readBytes() }
             return CompressionHelper(dictBytes)
         }

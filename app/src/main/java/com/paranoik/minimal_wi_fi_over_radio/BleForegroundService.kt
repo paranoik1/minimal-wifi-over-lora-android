@@ -54,6 +54,13 @@ class BleForegroundService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var stateCollectorJob: Job? = null
 
+    private data class NotificationSnapshot(
+        val deviceName: String,
+        val rssi: Int?,
+        val sessionId: UInt,
+        val progress: String
+    )
+
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
@@ -78,35 +85,53 @@ class BleForegroundService : Service() {
     @SuppressLint("MissingPermission")
     private fun observeBleState() {
         if (stateCollectorJob != null) return
-        val bleManager = applicationContext.appContainer.bleConnectionManager
+        val container = applicationContext.appContainer
+        val bleManager = container.bleConnectionManager
+        val sessionManager = container.loraSessionManager
         val notificationManager =
             getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
         stateCollectorJob = serviceScope.launch {
             // combine создает такой flow, который будет реагировать на изменение одного из StateFlow
-            // указанных в аргументах функции. Последним аргументов функции является функция
-            // преобразования двух значений StateFlow в пару (tuple) - это нужно, так как collect action
-            // принимает лишь 1 аргумент и не может принять сразу два значения
+            // указанных в аргументах функции. Последним аргументом функции является функция
+            // преобразования значений StateFlow в один объект, так как collect action
+            // принимает лишь 1 аргумент и не может принять сразу несколько значений
             combine(
                 bleManager.connectedDevice,
-                bleManager.lastRssi
-            ) { device, rssi ->
-                // runCatching нужен для удобной обработки ошибки (BluetoothDevice.name можно плучить только с определенным правами)
-                // именно поэтому мы можем здесь получить SecurityException. runCatchin возвращает объект Result,
+                bleManager.lastRssi,
+                sessionManager.selectedSessionState,
+                sessionManager.selectedSessionId
+            ) { device, rssi, session, sessionId ->
+                // runCatching нужен для удобной обработки ошибки (BluetoothDevice.name можно получить только с определенными правами)
+                // именно поэтому мы можем здесь получить SecurityException. runCatching возвращает объект Result,
                 // который может быть создан с помощью success метода (когда вызов внутри runCatching прошел успешно) или failure (когда произошла ошибка).
                 // У Result есть метод getOrNull который возвращает значение, если прошел успешный вызов и Null, когда произошла ошибка
                 val name = runCatching { device?.name }.getOrNull()
                     ?: device?.address
                     ?: "ESP32 LoRa"
-                name to rssi
-            }.collect { (deviceName, rssi) ->
-                val updated = buildNotification(deviceName = deviceName, rssi = rssi)
+
+                NotificationSnapshot(
+                    deviceName = name,
+                    rssi = rssi,
+                    sessionId = sessionId,
+                    progress = session.progressSummary()
+                )
+            }.collect { snapshot ->
+                val updated = buildNotification(
+                    deviceName = snapshot.deviceName,
+                    rssi = snapshot.rssi,
+                    progressText = "Сессия #${snapshot.sessionId} • ${snapshot.progress}"
+                )
                 notificationManager.notify(NOTIFICATION_ID, updated)
             }
         }
     }
 
-    private fun buildNotification(deviceName: String, rssi: Int?): Notification {
+    private fun buildNotification(
+        deviceName: String,
+        rssi: Int?,
+        progressText: String = ""
+    ): Notification {
         // intent, который будет вызван при нажатии на строку уведомления
         // в данном случае откроется Activity экран DeviceControlActivity
         val openAppIntent = Intent(this, DeviceControlActivity::class.java).apply {
@@ -119,12 +144,15 @@ class BleForegroundService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val rssiText = if (rssi != null) "RSSI: $rssi dBm" else "Ожидание пакетов..."
+        val contentParts = buildList {
+            if (progressText.isNotBlank()) add(progressText)
+            add(if (rssi != null) "RSSI: $rssi dBm" else "RSSI: —")
+        }
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .setContentTitle("Подключено к $deviceName")
-            .setContentText("LoRa канал активен • $rssiText")
+            .setContentText(contentParts.joinToString(" • "))
             .setOngoing(true) // Не может быть удалено пользователем со шторки (свайпом в право)
             .setOnlyAlertOnce(true) // не издавать звуков и вибраций (только при первом появлении)
             .setContentIntent(pendingIntent) // intent, который будет вызван при нажатии на строку уведомления
