@@ -1,8 +1,12 @@
 # Minimal Wi-Fi over LoRa — Android Application
 
-> Этот репозиторий содержит Android-приложение проекта **Minimal Wi-Fi over LoRa** и является одним из компонентов общей системы. Описание архитектуры, протокола и остальных компонентов находится в [основном репозитории](https://github.com/paranoik1/Minimal_Wi-Fi_over_Lora).
+<img src="./readme/app_icon.png" width="150" align="left" alt="Иконка приложения Minimal Wi-Fi over LoRa" />
 
-Android Application выступает пользовательским интерфейсом системы. Оно взаимодействует с клиентским узлом [ESP32 Client](https://github.com/paranoik1/minimal-wifi-over-lora-esp) по BLE (Bluetooth Low Energy), отвечает за формирование и отправку запросов к [Linux Server](https://github.com/paranoik1/minimal-wifi-over-lora-server), контроль доставки пакетов, распаковку и сборку полученных чанков, а также за отображение результата пользователю.
+<blockquote>
+  <p>Этот репозиторий содержит Android-приложение проекта <strong>Minimal Wi-Fi over LoRa</strong> и является одним из компонентов общей системы. Описание архитектуры, протокола и остальных компонентов находится в <a href="https://github.com/paranoik1/Minimal_Wi-Fi_over_Lora">основном репозитории</a>.</p>
+</blockquote>
+
+<p>Android Application выступает пользовательским интерфейсом системы. Оно взаимодействует с клиентским узлом <a href="https://github.com/paranoik1/minimal-wifi-over-lora-esp">ESP32 Client</a> по BLE (Bluetooth Low Energy), отвечает за формирование и отправку запросов к <a href="https://github.com/paranoik1/minimal-wifi-over-lora-server">Linux Server</a>, контроль доставки пакетов, распаковку и сборку полученных чанков, а также за отображение результата пользователю.</p>
 
 ## Реализовано
 
