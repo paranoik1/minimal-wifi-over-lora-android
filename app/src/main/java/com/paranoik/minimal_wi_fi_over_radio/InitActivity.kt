@@ -26,19 +26,23 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.BluetoothSearching
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -53,6 +57,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -63,6 +68,20 @@ class InitActivity : ComponentActivity() {
 
     // Действие, которое нужно выполнить сразу после включения Bluetooth или выдачи разрешений
     private var pendingBluetoothAction: (() -> Unit)? = null
+
+    // Сканер QR-кода сам сохраняет учётные данные в CredentialsRepository,
+    // поэтому сюда возвращается только результат RESULT_OK без секрета в Intent.
+    private val qrScanLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == RESULT_OK) {
+            Toast.makeText(
+                this,
+                "Данные пользователя сохранены",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
 
     private val bluetoothEnableLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -119,37 +138,48 @@ class InitActivity : ComponentActivity() {
                 // collectAsStateWithLifecycle продолжает получать обновления только в
                 // определенном состоянии жизненного цикла activity (по умолчанию State.STARTED)
                 // Отписывается, когда экран находится в любом другом состоянии (Resume, Destroy)
+                val credentials by viewModel.credentials.collectAsStateWithLifecycle()
                 val isScanning by viewModel.isScanning.collectAsStateWithLifecycle()
                 val foundDevices by viewModel.foundDevices.collectAsStateWithLifecycle()
                 val savedDevices by viewModel.savedDevices.collectAsStateWithLifecycle()
 
-                Scaffold(modifier = Modifier.fillMaxSize()) { innerPadding ->
-                    InitScreen(
-                        modifier = Modifier.padding(innerPadding),
-                        isScanning = isScanning,
-                        savedDevices = savedDevices,
-                        foundDevices = foundDevices,
-                        onToggleScan = {
-                            if (isScanning) {
-                                stopScanningSafely()
-                            } else {
-                                checkPermissionsAndRun { startScanningSafely() }
-                            }
-                        },
-                        onSelectSavedDevice = { savedDevice ->
-                            checkPermissionsAndRun {
-                                connectToSavedAndNavigate(savedDevice)
-                            }
-                        },
-                        onRemoveSavedDevice = { address ->
-                            viewModel.removeSavedDevice(address)
-                        },
-                        onSelectFoundDevice = { device ->
-                            checkPermissionsAndRun {
-                                connectToScannedAndNavigate(device)
-                            }
-                        }
+                if (credentials == null) {
+                    // Пока нет учётных данных из QR-кода, не показываем экран BLE
+                    // и не запрашиваем Bluetooth-разрешения.
+                    QrOnboardingScreen(
+                        modifier = Modifier.fillMaxSize(),
+                        onScanQr = { openQrScanner() }
                     )
+                } else {
+                    Scaffold(modifier = Modifier.fillMaxSize()) { innerPadding ->
+                        InitScreen(
+                            modifier = Modifier.padding(innerPadding),
+                            isScanning = isScanning,
+                            savedDevices = savedDevices,
+                            foundDevices = foundDevices,
+                            onScanQr = { openQrScanner() },
+                            onToggleScan = {
+                                if (isScanning) {
+                                    stopScanningSafely()
+                                } else {
+                                    checkPermissionsAndRun { startScanningSafely() }
+                                }
+                            },
+                            onSelectSavedDevice = { savedDevice ->
+                                checkPermissionsAndRun {
+                                    connectToSavedAndNavigate(savedDevice)
+                                }
+                            },
+                            onRemoveSavedDevice = { address ->
+                                viewModel.removeSavedDevice(address)
+                            },
+                            onSelectFoundDevice = { device ->
+                                checkPermissionsAndRun {
+                                    connectToScannedAndNavigate(device)
+                                }
+                            }
+                        )
+                    }
                 }
             }
         }
@@ -227,6 +257,93 @@ class InitActivity : ComponentActivity() {
         val intent = Intent(this, DeviceControlActivity::class.java)
         startActivity(intent)
     }
+
+    private fun openQrScanner() {
+        qrScanLauncher.launch(Intent(this, QrScanActivity::class.java))
+    }
+}
+
+/**
+ * Экран первого запуска: пока у пользователя нет учётных данных из QR-кода,
+ * вместо выбора ESP32 показываем онбординг со сканированием.
+ */
+@Composable
+private fun QrOnboardingScreen(
+    modifier: Modifier = Modifier,
+    onScanQr: () -> Unit
+) {
+    Column(
+        modifier = modifier
+            .systemBarsPadding()
+            .padding(horizontal = 28.dp, vertical = 24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        Surface(
+            shape = CircleShape,
+            color = MaterialTheme.colorScheme.primaryContainer,
+            modifier = Modifier.size(112.dp)
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = Icons.Default.QrCodeScanner,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(56.dp)
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(24.dp))
+
+        Text(
+            text = "Регистрация в сети",
+            style = MaterialTheme.typography.headlineSmall,
+            fontWeight = FontWeight.Bold,
+            color = MaterialTheme.colorScheme.primary,
+            textAlign = TextAlign.Center
+        )
+
+        Spacer(modifier = Modifier.height(12.dp))
+
+        Text(
+            text = "Отсканируйте QR-код из административной панели сервера. " +
+                    "Он содержит ваш user_id и секретный ключ.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center
+        )
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        Text(
+            text = "Ключ хранится в защищённом хранилище устройства и никуда не отправляется.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center
+        )
+
+        Spacer(modifier = Modifier.height(32.dp))
+
+        Button(
+            onClick = onScanQr,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(54.dp),
+            shape = RoundedCornerShape(12.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Default.QrCodeScanner,
+                contentDescription = null,
+                modifier = Modifier.size(22.dp)
+            )
+            Spacer(modifier = Modifier.width(10.dp))
+            Text(
+                text = "Сканировать QR-код",
+                fontWeight = FontWeight.SemiBold
+            )
+        }
+    }
 }
 
 @Composable
@@ -236,6 +353,7 @@ fun InitScreen(
     isScanning: Boolean,
     savedDevices: List<SavedBleDevice>,
     foundDevices: List<BluetoothDevice>,
+    onScanQr: () -> Unit,
     onToggleScan: () -> Unit,
     onSelectSavedDevice: (SavedBleDevice) -> Unit,
     onRemoveSavedDevice: (String) -> Unit,
@@ -246,19 +364,36 @@ fun InitScreen(
             .fillMaxSize()
             .padding(horizontal = 20.dp, vertical = 16.dp)
     ) {
-        // Заголовок экрана
-        Text(
-            text = "Minimal Wi-Fi over LoRa",
-            style = MaterialTheme.typography.headlineSmall,
-            fontWeight = FontWeight.Bold,
-            color = MaterialTheme.colorScheme.primary
-        )
-        Spacer(modifier = Modifier.height(4.dp))
-        Text(
-            text = "Подключение к клиентскому устройству ESP32",
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
+        // Заголовок экрана и кнопка повторного сканирования QR-кода
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Minimal Wi-Fi over LoRa",
+                    style = MaterialTheme.typography.headlineSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "Подключение к клиентскому устройству ESP32",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Spacer(modifier = Modifier.width(12.dp))
+            FilledTonalIconButton(
+                onClick = onScanQr,
+                modifier = Modifier.size(48.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.QrCodeScanner,
+                    contentDescription = "Сканировать QR-код повторно"
+                )
+            }
+        }
 
         Spacer(modifier = Modifier.height(20.dp))
 

@@ -88,6 +88,11 @@ private class SessionContext(
     var ackRetryJob: Job? = null
     var reportTimerJob: Job? = null
 
+    // user_id, зафиксированный на момент старта запроса в этой сессии.
+    // Все пакеты сессии (запрос, отчёты, FINISH_SESSION) и фильтрация входящих
+    // используют именно его, даже если пользователь обновит QR-код.
+    var userId: UInt? = null
+
     fun cancelTimers() {
         ackRetryJob?.cancel()
         ackRetryJob = null
@@ -112,12 +117,11 @@ class LoraSessionManager(
     private val bleConnectionManager: BleConnectionManager,
     private val compressionHelper: CompressionHelper,
     private val scope: CoroutineScope,
-    private val userId: UInt = DEFAULT_USER_ID
+    private val credentialsProvider: () -> UserCredentials?
 ) {
     companion object {
         private const val TAG = "LORA_SESSION_MGR"
 
-        const val DEFAULT_USER_ID: UInt = 1u
         const val DEFAULT_SESSION_ID: UInt = 0u
         const val MAX_SESSIONS: UInt = 16u
 
@@ -245,8 +249,26 @@ class LoraSessionManager(
             fullCompressed = requestFullCompressed
         )
 
+        val credentials = credentialsProvider()
+        if (credentials == null) {
+            ctx.userId = null
+            updateSessionState(ctx) {
+                it.copy(
+                    requestPayload = trimmedPayload,
+                    expectedResponseType = expectedType,
+                    fullCompressed = requestFullCompressed,
+                    status = SessionTransferStatus.ERROR,
+                    errorMessage = "Не отсканирован QR-код пользователя",
+                    startedAtMs = System.currentTimeMillis(),
+                    finishedAtMs = null
+                )
+            }
+            return
+        }
+
         val payloadBytes = CharsetHelper.encode(trimmedPayload)
         if (payloadBytes.size > PACKET_PAYLOAD_LENGTH) {
+            ctx.userId = null
             updateSessionState(ctx) {
                 it.copy(
                     requestPayload = trimmedPayload,
@@ -259,14 +281,18 @@ class LoraSessionManager(
             return
         }
 
+        // Фиксируем user_id на сессии до отправки запроса
+        val requestUserId = credentials.userId.toUInt()
+
         val requestFlags = if (requestFullCompressed) {
             PacketFlags.FLAG_RESPONSE_NEEDED_FULL_PAYLOAD_COMPRESSED
         } else {
             0u
         }
 
+        ctx.userId = requestUserId
         val requestPacket = Packet(
-            userId = userId,
+            userId = requestUserId,
             msgType = MessageType.MSG_REQUEST,
             sessionId = sessionId,
             flags = requestFlags,
@@ -414,8 +440,9 @@ class LoraSessionManager(
                     return@launch
                 }
 
+                val sessionUserId = ctx.userId ?: return@launch
                 val reportPackets = ctx.compiler.buildMissingPacketsReport(
-                    userId = userId,
+                    userId = sessionUserId,
                     sessionId = ctx.sessionId
                 )
 
@@ -443,13 +470,17 @@ class LoraSessionManager(
             return
         }
 
-        if (packet.userId != userId) {
-            Log.d(TAG, "Отброшен пакет чужого пользователя: userId=${packet.userId} (наш userId=$userId)")
+        val ctx = getOrCreateSessionContext(packet.sessionId)
+        val sessionUserId = ctx.userId
+        if (sessionUserId == null) {
+            Log.d(TAG, "Отброшен пакет для сессии #${ctx.sessionId}, запрос в которой ещё не отправлялся")
             return
-
         }
 
-        val ctx = getOrCreateSessionContext(packet.sessionId)
+        if (packet.userId != sessionUserId) {
+            Log.d(TAG, "Отброшен пакет чужого пользователя: userId=${packet.userId} (наш userId=$sessionUserId)")
+            return
+        }
 
         // Проверяем пакет на полный дубликат по его хешу
         val pktHash = packet.hashCode()
@@ -536,7 +567,7 @@ class LoraSessionManager(
                         errorMessage = null
                     )
                 }
-                sendFinishSessionPacket(ctx.sessionId)
+                sendFinishSessionPacket(ctx)
             }
 
             else -> {
@@ -558,16 +589,17 @@ class LoraSessionManager(
     /**
      * Отправляет серверу пакет FINISH_SESSION, чтобы сообщить, что все чанки получены.
      */
-    private fun sendFinishSessionPacket(sessionId: UInt) {
+    private fun sendFinishSessionPacket(ctx: SessionContext) {
+        val sessionUserId = ctx.userId ?: return
         val finishPacket = Packet(
-            userId = userId,
+            userId = sessionUserId,
             msgType = MessageType.FINISH_SESSION,
-            sessionId = sessionId,
+            sessionId = ctx.sessionId,
             flags = 0u,
             pktId = 0u,
             payload = byteArrayOf()
         )
-        Log.i(TAG, "Все пакеты сессии #$sessionId собраны! Отправляем FINISH_SESSION серверу")
+        Log.i(TAG, "Все пакеты сессии #${ctx.sessionId} собраны! Отправляем FINISH_SESSION серверу")
         bleConnectionManager.sendPacket(finishPacket)
     }
 

@@ -22,6 +22,10 @@ class InitActivityViewModel(application: Application) : AndroidViewModel(applica
     private val scannerManager = container.bleScannerManager
     private val savedDevicesRepo = container.savedDevicesRepository
     private val connectionManager = container.bleConnectionManager
+    private val credentialsRepo = container.credentialsRepository
+
+    // Учётные данные из QR-кода: null означает, что нужен онбординг со сканированием
+    val credentials: StateFlow<UserCredentials?> = credentialsRepo.credentials
 
     // Состояние активного сканирования
     val isScanning: StateFlow<Boolean> = scannerManager.isScanning

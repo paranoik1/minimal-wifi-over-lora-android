@@ -31,6 +31,13 @@ class AppContainer(context: Context) {
     }
 
     /**
+     * Защищённое хранилище учётных данных пользователя (user_id и secret_key из QR-кода).
+     */
+    val credentialsRepository: CredentialsRepository by lazy {
+        CredentialsRepository(appContext)
+    }
+
+    /**
      * Хранилище ранее подключенных клиентских устройств ESP32.
      */
     val savedDevicesRepository: SavedDevicesRepository by lazy {
@@ -62,7 +69,9 @@ class AppContainer(context: Context) {
         LoraSessionManager(
             bleConnectionManager = bleConnectionManager,
             compressionHelper = compressionHelper,
-            scope = applicationScope
+            scope = applicationScope,
+            // user_id берём из данных QR-кода, сохранённых при онбординге
+            credentialsProvider = { credentialsRepository.credentials.value }
         )
     }
 }

@@ -14,11 +14,25 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.CAMERA" />
+
+    <!--
+        ML Kit / CameraX приносят в manifest сетевые разрешения из своих библиотек.
+        Приложению интернет не нужен: сканирование QR и распознавание работают офлайн,
+        поэтому явно удаляем эти разрешения при слиянии manifest.
+    -->
+    <uses-permission
+        android:name="android.permission.INTERNET"
+        tools:node="remove" />
+    <uses-permission
+        android:name="android.permission.ACCESS_NETWORK_STATE"
+        tools:node="remove" />
 <!--    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"-->
 <!--        android:maxSdkVersion="30" />-->
 
     <uses-feature android:required="true" android:name="android.hardware.bluetooth" />
     <uses-feature android:required="true" android:name="android.hardware.bluetooth_le" />
+    <uses-feature android:required="false" android:name="android.hardware.camera" />
 
     <application
         android:name=".App"
@@ -39,6 +53,10 @@
             android:name=".DeviceControlActivity"
             android:windowSoftInputMode="adjustResize">
         </activity>
+        <activity
+            android:name=".QrScanActivity"
+            android:exported="false"
+            android:theme="@style/Theme.MinimalWiFiOverRadio" />
         <activity
             android:name=".InitActivity"
             android:exported="true"
