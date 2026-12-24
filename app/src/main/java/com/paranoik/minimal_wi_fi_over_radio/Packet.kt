@@ -1,4 +1,3 @@
-
 package com.paranoik.minimal_wi_fi_over_radio
 
 import java.nio.ByteBuffer
@@ -10,12 +9,20 @@ import kotlin.experimental.and
 const val MAGIC_BYTE_FIRST = 0x55.toByte()
 const val MAGIC_BYTE_SECOND = 0xAA.toByte()
 const val MAX_PACKET_SIZE = 230
-const val METADATA_PACKET_SIZE = 7
+// MAGIC(2) + user/msg(1) + session/flags(1) + pkt_id(2) + length(1) + req_id(2)
+const val METADATA_PACKET_SIZE = 9
 const val BYTES_AFTER_PAYLOAD = 1
+// Максимальный размер payload на проводе (включая тег ChaCha20-Poly1305)
 const val PACKET_PAYLOAD_LENGTH = MAX_PACKET_SIZE - METADATA_PACKET_SIZE - BYTES_AFTER_PAYLOAD
+
+// Размер тега аутентификации ChaCha20-Poly1305
+const val AEAD_TAG_SIZE = 16
+// Максимальный размер открытого текста: на проводе к нему добавляется тег
+const val MAX_PLAINTEXT_PAYLOAD_SIZE = PACKET_PAYLOAD_LENGTH - AEAD_TAG_SIZE
 
 const val USER_ID_BITS = 4
 const val PACKET_ID_BITS = 2 * 8
+const val REQ_ID_BITS = 2 * 8
 
 typealias CRC = UByte
 
@@ -77,6 +84,7 @@ class Packet(
     val flags: UInt,
     val pktId: UInt,
     val payload: ByteArray,
+    val reqId: UInt = 0u,
     var crc: CRC? = null
 ) {
     companion object {
@@ -97,6 +105,7 @@ class Packet(
             val sessionInfo = buffer.get().toUByte().toUInt()
             val pktId = buffer.getShort().toUShort().toUInt()
             val lengthPayload = buffer.get().toUByte().toInt()
+            val reqId = buffer.getShort().toUShort().toUInt()
 
             require(buffer.remaining() >= lengthPayload + 1) {
                 "Недостаточно данных для чтения payload и CRC"
@@ -118,6 +127,7 @@ class Packet(
                 flags = flags,
                 pktId = pktId,
                 payload = payload,
+                reqId = reqId,
                 crc = crc
             )
         }
@@ -166,6 +176,10 @@ class Packet(
             "pktId должен помещаться в 16 бит, получено: $pktId"
         }
 
+        require(reqId < (1u shl REQ_ID_BITS)) {
+            "reqId должен помещаться в 16 бит, получено: $reqId"
+        }
+
         require(payload.size <= PACKET_PAYLOAD_LENGTH) {
             "Размер полезной нагрузки не должен превышать $PACKET_PAYLOAD_LENGTH байт"
         }
@@ -175,17 +189,42 @@ class Packet(
         }
     }
 
-    private fun toBytesWithoutCrc(): ByteArray {
+    /**
+     * Собирает 9-байтовый заголовок пакета: MAGIC + метаданные до req_id.
+     *
+     * Длина payload передаётся явно: при шифровании в заголовок должна попасть
+     * длина уже зашифрованного payload, а не открытого текста из этого Packet.
+     */
+    fun headerBytes(lengthPayload: Int = payload.size): ByteArray {
+        require(lengthPayload in 0..PACKET_PAYLOAD_LENGTH) {
+            "Длина payload должна быть в диапазоне 0..$PACKET_PAYLOAD_LENGTH, получено: $lengthPayload"
+        }
+
         val header = (userId shl 4) or msgType.code.toUInt()
         val sessionInfo = (sessionId shl 4) or flags
 
         return ByteBuffer
-            .allocate(METADATA_PACKET_SIZE - 2 + payload.size)
+            .allocate(METADATA_PACKET_SIZE)
             .order(ByteOrder.BIG_ENDIAN)
+            .put(MAGIC_BYTE_FIRST)
+            .put(MAGIC_BYTE_SECOND)
             .put(header.toByte())
             .put(sessionInfo.toByte())
             .putShort(pktId.toShort())
-            .put(payload.size.toByte())
+            .put(lengthPayload.toByte())
+            .putShort(reqId.toShort())
+            .array()
+    }
+
+    private fun toBytesWithoutCrc(): ByteArray {
+        // Используем тот же заголовок, но без MAGIC: CRC считается начиная с header-байта
+        val header = headerBytes()
+        val payloadStart = 2
+
+        return ByteBuffer
+            .allocate(header.size - payloadStart + payload.size)
+            .order(ByteOrder.BIG_ENDIAN)
+            .put(header, payloadStart, header.size - payloadStart)
             .put(payload)
             .array()
     }
@@ -220,6 +259,7 @@ class Packet(
                 "sessionId=$sessionId, " +
                 "flags=${flags.toString(2).padStart(4, '0')}, " +
                 "pktId=$pktId, " +
+                "reqId=$reqId, " +
                 "lengthPayload=${payload.size}, " +
                 "crc=0x${crc?.toString(16)?.padStart(2, '0')}" +
                 ")"

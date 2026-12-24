@@ -38,6 +38,23 @@ class AppContainer(context: Context) {
     }
 
     /**
+     * Хранилище монотонно растущих req_id для каждого пользователя.
+     */
+    val requestIdRepository: RequestIdRepository by lazy {
+        RequestIdRepository(appContext)
+    }
+
+    /**
+     * Шифрование и аутентификация payload пакетов ChaCha20-Poly1305.
+     * Ключ берётся из текущих учётных данных, полученных из QR-кода.
+     */
+    val packetCrypto: PacketCrypto by lazy {
+        PacketCrypto(
+            keyProvider = { credentialsRepository.credentials.value?.secretKeyBytes }
+        )
+    }
+
+    /**
      * Хранилище ранее подключенных клиентских устройств ESP32.
      */
     val savedDevicesRepository: SavedDevicesRepository by lazy {
@@ -71,7 +88,9 @@ class AppContainer(context: Context) {
             compressionHelper = compressionHelper,
             scope = applicationScope,
             // user_id берём из данных QR-кода, сохранённых при онбординге
-            credentialsProvider = { credentialsRepository.credentials.value }
+            credentialsProvider = { credentialsRepository.credentials.value },
+            requestIdRepository = requestIdRepository,
+            packetCrypto = packetCrypto
         )
     }
 }

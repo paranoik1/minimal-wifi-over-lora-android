@@ -4,11 +4,6 @@ import java.util.TreeMap
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
-fun decryptPayload(payload: ByteArray): ByteArray {
-    return payload
-}
-
-
 /**
  * Слот одного пакета в ответе сервера.
  * Позволяет отобразить ответ «как есть» — со всеми полученными чанками
@@ -108,20 +103,25 @@ class ResponseCompiler(
     fun buildMissingPacketsReport(
         userId: UInt,
         sessionId: UInt,
-        maxPayloadSize: Int = PACKET_PAYLOAD_LENGTH
+        reqId: UInt = 0u,
+        maxPayloadSize: Int = MAX_PLAINTEXT_PAYLOAD_SIZE
     ): List<Packet> {
         if (_responseState.value.isFinal) return emptyList()
         return MissingPacketsReporter.createReportPackets(
             userId = userId,
             sessionId = sessionId,
             receivedPacketIds = receivedChunks.keys.toSet(),
-            maxPayloadSize = maxPayloadSize
+            maxPayloadSize = maxPayloadSize,
+            reqId = reqId
         )
     }
 
+    /**
+     * Принимает уже расшифрованный и аутентифицированный пакет от сервера.
+     */
     @Synchronized
     fun addPacket(pkt: Packet) {
-        val rawPayload = decryptPayload(pkt.payload)
+        val rawPayload = pkt.payload
 
         // Если сервер прислал пакет ошибки — сразу завершаем сборку с ошибкой
         if (pkt.msgType == MessageType.ERROR_RESPONSE) {

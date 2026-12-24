@@ -11,17 +11,23 @@ import org.junit.Test
 class PacketTests {
     @Test
     fun packetFromBytes() {
-        // python object - Packet(0, 1, 1, b"Hello", MessageType.RESPONSE_SERVER, 0) && crc == 188
-        val byteArray: ByteArray =
-            byteArrayOf(MAGIC_BYTE_FIRST, MAGIC_BYTE_SECOND, 0x12, 0x10, 0x00, 0x00, 0x05, 0x48, 0x65, 0x6c, 0x6c, 0x6f, 0xbc.toByte())
+        // python Packet(0, 1, 1, b"Hello", MessageType.RESPONSE_SERVER, 0, req_id=0x1234)
+        // Заголовок 9 байт: MAGIC + user/msg + session/flags + pkt_id + length + req_id
+        val byteArray: ByteArray = "55aa1210000005123448656c6c6f44"
+            .chunked(2)
+            .map { it.toInt(16).toByte() }
+            .toByteArray()
         val pkt = Packet.fromBytes(byteArray)
 
-        assertEquals(pkt.userId, 1u)
-        assertEquals(pkt.msgType, MessageType.RESPONSE_SERVER)
-        assertEquals(pkt.sessionId, 1u)
-        assertEquals(pkt.flags, 0u)
-        assertEquals(pkt.pktId, 0u)
-        assertEquals(pkt.crc, 188.toUByte())
+        assertEquals(1u, pkt.userId)
+        assertEquals(MessageType.RESPONSE_SERVER, pkt.msgType)
+        assertEquals(1u, pkt.sessionId)
+        assertEquals(0u, pkt.flags)
+        assertEquals(0u, pkt.pktId)
+        assertEquals(0x1234u, pkt.reqId)
+        assertEquals("Hello", pkt.payload.decodeToString())
+        assertEquals(0x44.toUByte(), pkt.crc)
+        assertArrayEquals(byteArray, pkt.toBytes())
     }
 
     @Test
@@ -42,11 +48,21 @@ class PacketTests {
 
     @Test
     fun decompressChunkTest() {
-        val bytes: ByteArray = "55-AA-12-05-00-07-97-28-B5-2F-FD-00-00-75-04-00-52-49-1A-1E-A0-A5-69-0C-1E-85-97-6E-42-7E-5B-6F-B2-84-DF-0A-98-89-BA-6C-F7-FC-FF-FF-9B-ED-FD-C0-CD-0A-C8-A8-2A-AE-8C-A7-0E-8A-7C-00-44-DB-AB-ED-A1-39-5B-B5-9D-DA-46-C6-57-55-AF-68-33-9E-8C-1F-1F-CA-9F-95-73-E7-E5-1C-F9-70-66-82-3D-F4-92-97-D9-CB-78-E1-63-B3-9B-73-C2-97-6C-34-35-0F-F8-8A-AE-0A-FA-DC-66-CE-8F-03-08-77-2E-02-0D-00-55-43-59-E6-80-50-56-3C-0D-48-65-35-54-03-9E-C5-4F-63-57-B6-92-61-EA-96-54-06-A9-32-2A-B6-26-19-31"
+        // Старый вектор содержал 7-байтовый заголовок без req_id:
+        // [0..6] заголовок, [7..size-2] payload, [size-1] crc.
+        val legacyBytes: ByteArray = "55-AA-12-05-00-07-97-28-B5-2F-FD-00-00-75-04-00-52-49-1A-1E-A0-A5-69-0C-1E-85-97-6E-42-7E-5B-6F-B2-84-DF-0A-98-89-BA-6C-F7-FC-FF-FF-9B-ED-FD-C0-CD-0A-C8-A8-2A-AE-8C-A7-0E-8A-7C-00-44-DB-AB-ED-A1-39-5B-B5-9D-DA-46-C6-57-55-AF-68-33-9E-8C-1F-1F-CA-9F-95-73-E7-E5-1C-F9-70-66-82-3D-F4-92-97-D9-CB-78-E1-63-B3-9B-73-C2-97-6C-34-35-0F-F8-8A-AE-0A-FA-DC-66-CE-8F-03-08-77-2E-02-0D-00-55-43-59-E6-80-50-56-3C-0D-48-65-35-54-03-9E-C5-4F-63-57-B6-92-61-EA-96-54-06-A9-32-2A-B6-26-19-31"
             .split("-")
             .map { it.toInt(16).toByte() }
             .toByteArray()
-        val packet = Packet.fromBytes(bytes)
+        val payload = legacyBytes.copyOfRange(7, legacyBytes.size - 1)
+        val packet = Packet(
+            userId = 1u,
+            msgType = MessageType.RESPONSE_SERVER,
+            sessionId = 0u,
+            flags = PacketFlags.FLAG_COMPRESSED,
+            pktId = 7u,
+            payload = payload
+        )
         val chunk = CompressionHelper().decompress(packet.payload, ExpectedResponseType.TEXT)
         assertTrue(chunk.decodeToString().isNotBlank())
     }

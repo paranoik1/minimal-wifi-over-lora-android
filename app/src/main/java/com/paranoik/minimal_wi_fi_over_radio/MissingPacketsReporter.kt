@@ -81,7 +81,8 @@ object MissingPacketsReporter {
         userId: UInt,
         sessionId: UInt,
         receivedPacketIds: Set<UInt>,
-        maxPayloadSize: Int = PACKET_PAYLOAD_LENGTH
+        maxPayloadSize: Int = MAX_PLAINTEXT_PAYLOAD_SIZE,
+        reqId: UInt = 0u
     ): List<Packet> {
         val maxPktId = receivedPacketIds.maxOrNull() ?: return emptyList()
         require(maxPayloadSize > MAX_PKT_ID_BYTES) {
@@ -105,7 +106,8 @@ object MissingPacketsReporter {
                     sessionId = sessionId,
                     flags = 0u,
                     pktId = 0u,
-                    payload = maxPktIdHeader
+                    payload = maxPktIdHeader,
+                    reqId = reqId
                 )
             )
         }
@@ -133,7 +135,8 @@ object MissingPacketsReporter {
                         sessionId = sessionId,
                         reportPktId = currentReportPktId,
                         maxPktIdHeader = if (currentReportPktId == 0u) maxPktIdHeader else null,
-                        items = currentItems
+                        items = currentItems,
+                        reqId = reqId
                     )
                 )
                 currentReportPktId++
@@ -153,7 +156,8 @@ object MissingPacketsReporter {
                     sessionId = sessionId,
                     reportPktId = currentReportPktId,
                     maxPktIdHeader = if (currentReportPktId == 0u) maxPktIdHeader else null,
-                    items = currentItems
+                    items = currentItems,
+                    reqId = reqId
                 )
             )
         }
@@ -166,7 +170,8 @@ object MissingPacketsReporter {
         sessionId: UInt,
         reportPktId: UInt,
         maxPktIdHeader: ByteArray?,
-        items: List<String>
+        items: List<String>,
+        reqId: UInt
     ): Packet {
         val textBytes = CharsetHelper.encode(items.joinToString(separator = DELIMITER_ITEMS))
         val payload = if (maxPktIdHeader != null) {
@@ -181,7 +186,8 @@ object MissingPacketsReporter {
             sessionId = sessionId,
             flags = 0u,
             pktId = reportPktId,
-            payload = payload
+            payload = payload,
+            reqId = reqId
         )
     }
 

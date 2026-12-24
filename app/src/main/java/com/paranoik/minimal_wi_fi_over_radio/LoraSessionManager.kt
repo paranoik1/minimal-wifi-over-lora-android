@@ -88,6 +88,9 @@ private class SessionContext(
     var ackRetryJob: Job? = null
     var reportTimerJob: Job? = null
 
+    // FINISH_SESSION должен уйти ровно один раз для завершённой сессии
+    var finishSessionSent: Boolean = false
+
     // user_id, зафиксированный на момент старта запроса в этой сессии.
     // Все пакеты сессии (запрос, отчёты, FINISH_SESSION) и фильтрация входящих
     // используют именно его, даже если пользователь обновит QR-код.
@@ -117,7 +120,9 @@ class LoraSessionManager(
     private val bleConnectionManager: BleConnectionManager,
     private val compressionHelper: CompressionHelper,
     private val scope: CoroutineScope,
-    private val credentialsProvider: () -> UserCredentials?
+    private val credentialsProvider: () -> UserCredentials?,
+    private val requestIdRepository: RequestIdRepository,
+    private val packetCrypto: PacketCrypto
 ) {
     companion object {
         private const val TAG = "LORA_SESSION_MGR"
@@ -240,6 +245,7 @@ class LoraSessionManager(
 
         val ctx = getOrCreateSessionContext(sessionId)
         ctx.cancelTimers()
+        ctx.finishSessionSent = false
         ctx.receivedPacketHashes.clear()
 
         val expectedType = overrideResponseType
@@ -267,7 +273,7 @@ class LoraSessionManager(
         }
 
         val payloadBytes = CharsetHelper.encode(trimmedPayload)
-        if (payloadBytes.size > PACKET_PAYLOAD_LENGTH) {
+        if (payloadBytes.size > MAX_PLAINTEXT_PAYLOAD_SIZE) {
             ctx.userId = null
             updateSessionState(ctx) {
                 it.copy(
@@ -275,7 +281,7 @@ class LoraSessionManager(
                     expectedResponseType = expectedType,
                     fullCompressed = requestFullCompressed,
                     status = SessionTransferStatus.ERROR,
-                    errorMessage = "Запрос слишком длинный (${payloadBytes.size} байт, макс. $PACKET_PAYLOAD_LENGTH)"
+                    errorMessage = "Запрос слишком длинный (${payloadBytes.size} байт, макс. $MAX_PLAINTEXT_PAYLOAD_SIZE)"
                 )
             }
             return
@@ -283,6 +289,22 @@ class LoraSessionManager(
 
         // Фиксируем user_id на сессии до отправки запроса
         val requestUserId = credentials.userId.toUInt()
+
+        // Новый запрос всегда получает новый монотонный req_id
+        val requestReqId = requestIdRepository.next(credentials.userId)
+        if (requestReqId == null) {
+            ctx.userId = null
+            updateSessionState(ctx) {
+                it.copy(
+                    requestPayload = trimmedPayload,
+                    expectedResponseType = expectedType,
+                    fullCompressed = requestFullCompressed,
+                    status = SessionTransferStatus.ERROR,
+                    errorMessage = "Исчерпан диапазон req_id (16 бит). Перегенерируйте ключ пользователя в панели сервера"
+                )
+            }
+            return
+        }
 
         val requestFlags = if (requestFullCompressed) {
             PacketFlags.FLAG_RESPONSE_NEEDED_FULL_PAYLOAD_COMPRESSED
@@ -297,7 +319,8 @@ class LoraSessionManager(
             sessionId = sessionId,
             flags = requestFlags,
             pktId = 0u,
-            payload = payloadBytes
+            payload = payloadBytes,
+            reqId = requestReqId
         )
         ctx.lastRequestPacket = requestPacket
 
@@ -338,7 +361,21 @@ class LoraSessionManager(
         requestPacket: Packet,
         attempt: Int
     ) {
-        bleConnectionManager.sendPacket(requestPacket) { gattStatus ->
+        val encryptedPacket = try {
+            packetCrypto.seal(requestPacket, PacketDirection.CLIENT_TO_SERVER)
+        } catch (e: Exception) {
+            Log.e(TAG, "Ошибка шифрования MSG_REQUEST: ${e.javaClass.simpleName}")
+            ctx.cancelTimers()
+            updateSessionState(ctx) {
+                it.copy(
+                    status = SessionTransferStatus.ERROR,
+                    errorMessage = "Не удалось зашифровать запрос"
+                )
+            }
+            return
+        }
+
+        bleConnectionManager.sendPacket(encryptedPacket) { gattStatus ->
             if (gattStatus != BluetoothGatt.GATT_SUCCESS) {
                 Log.e(TAG, "Ошибка записи MSG_REQUEST по BLE: status=$gattStatus")
                 ctx.cancelTimers()
@@ -441,22 +478,52 @@ class LoraSessionManager(
                 }
 
                 val sessionUserId = ctx.userId ?: return@launch
-                val reportPackets = ctx.compiler.buildMissingPacketsReport(
+
+                // Проверяем, есть ли что отправлять, чтобы не расходовать req_id впустую
+                val previewPackets = ctx.compiler.buildMissingPacketsReport(
                     userId = sessionUserId,
                     sessionId = ctx.sessionId
                 )
-
-                if (reportPackets.isEmpty())
+                if (previewPackets.isEmpty())
                     continue
+
+                // Каждый новый REPORT — новое логическое сообщение со своим req_id.
+                // Все пакеты одного разбитого отчёта получают этот же req_id.
+                val reportReqId = requestIdRepository.next(sessionUserId.toInt())
+                if (reportReqId == null) {
+                    Log.e(
+                        TAG,
+                        "Не удалось выделить req_id для RECEIVED_PACKETS_REPORT сессии #${ctx.sessionId}"
+                    )
+                    return@launch
+                }
+                val reportPackets = ctx.compiler.buildMissingPacketsReport(
+                    userId = sessionUserId,
+                    sessionId = ctx.sessionId,
+                    reqId = reportReqId
+                )
 
                 Log.i(
                     TAG,
                     "Тишина ${REPORT_SILENCE_TIMEOUT_MS}мс. Отправка RECEIVED_PACKETS_REPORT " +
-                            "для сессии #${ctx.sessionId}: ${reportPackets.size} пакет(ов)"
+                            "для сессии #${ctx.sessionId} (reqId=$reportReqId): ${reportPackets.size} пакет(ов)"
                 )
 
                 for (reportPkt in reportPackets) {
-                    bleConnectionManager.sendPacket(reportPkt)
+                    try {
+                        val encryptedReport = packetCrypto.seal(
+                            reportPkt,
+                            PacketDirection.CLIENT_TO_SERVER
+                        )
+                        bleConnectionManager.sendPacket(encryptedReport)
+                    } catch (e: Exception) {
+                        Log.e(
+                            TAG,
+                            "Не удалось зашифровать RECEIVED_PACKETS_REPORT для сессии #${ctx.sessionId}: " +
+                                    e.javaClass.simpleName
+                        )
+                        return@launch
+                    }
                 }
             }
         }
@@ -470,7 +537,7 @@ class LoraSessionManager(
             return
         }
 
-        val ctx = getOrCreateSessionContext(packet.sessionId)
+        val ctx = sessions[packet.sessionId] ?: return
         val sessionUserId = ctx.userId
         if (sessionUserId == null) {
             Log.d(TAG, "Отброшен пакет для сессии #${ctx.sessionId}, запрос в которой ещё не отправлялся")
@@ -479,6 +546,11 @@ class LoraSessionManager(
 
         if (packet.userId != sessionUserId) {
             Log.d(TAG, "Отброшен пакет чужого пользователя: userId=${packet.userId} (наш userId=$sessionUserId)")
+            return
+        }
+
+        if (packet.reqId != ctx.lastRequestPacket?.reqId) {
+            Log.d(TAG, "Отброщен пакет с некорректным reqId - replay атака или очень старый пакет")
             return
         }
 
@@ -491,7 +563,20 @@ class LoraSessionManager(
             }
         }
 
-        when (packet.msgType) {
+        // Проверяем тег ChaCha20-Poly1305 и расшифровываем payload.
+        // Пакет с неверным тегом отбрасывается и не попадает в сборщик ответа.
+        val decryptedPacket = try {
+            packetCrypto.open(packet, PacketDirection.SERVER_TO_CLIENT)
+        } catch (e: Exception) {
+            Log.w(
+                TAG,
+                "Отброшен пакет сессии #${ctx.sessionId}: не прошёл проверку подлинности " +
+                        "(${e.javaClass.simpleName})"
+            )
+            return
+        }
+
+        when (decryptedPacket.msgType) {
             MessageType.ACK_SERVER -> {
                 Log.i(TAG, "Получен ACK_SERVER для сессии #${ctx.sessionId}")
                 ctx.ackRetryJob?.cancel()
@@ -513,21 +598,28 @@ class LoraSessionManager(
             }
 
             MessageType.RESPONSE_SERVER, MessageType.ERROR_RESPONSE -> {
-                Log.d(TAG, "Получен пакет для сессии #${ctx.sessionId}: $packet")
+                Log.d(TAG, "Получен пакет для сессии #${ctx.sessionId}: $decryptedPacket")
                 // Если ACK потерялся, но уже пошел поток RESPONSE_SERVER — останавливаем таймер повтора MSG_REQUEST
                 ctx.ackRetryJob?.cancel()
                 ctx.ackRetryJob = null
 
-                ctx.compiler.addPacket(packet)
+                ctx.compiler.addPacket(decryptedPacket)
 
-                if (packet.msgType == MessageType.RESPONSE_SERVER) {
+                if (decryptedPacket.msgType == MessageType.RESPONSE_SERVER) {
                     // Каждый новый пакет откладывает отправку отчета: ждем паузу в эфире
                     resetMissingPacketsReportWatchdog(ctx)
+
+                    // Отправляем FINISH_SESSION сразу после сборки всех пакетов,
+                    // не дожидаясь асинхронной доставки состояния через StateFlow
+                    val compilerState = ctx.compiler.responseState.value
+                    if (compilerState.isFinal && compilerState.error == null) {
+                        sendFinishSessionPacket(ctx)
+                    }
                 }
             }
 
             else -> {
-                Log.w(TAG, "Получен пакет с неожиданным для клиента типом: ${packet.msgType}")
+                Log.w(TAG, "Получен пакет с неожиданным для клиента типом: ${decryptedPacket.msgType}")
             }
         }
     }
@@ -590,17 +682,57 @@ class LoraSessionManager(
      * Отправляет серверу пакет FINISH_SESSION, чтобы сообщить, что все чанки получены.
      */
     private fun sendFinishSessionPacket(ctx: SessionContext) {
-        val sessionUserId = ctx.userId ?: return
-        val finishPacket = Packet(
-            userId = sessionUserId,
-            msgType = MessageType.FINISH_SESSION,
-            sessionId = ctx.sessionId,
-            flags = 0u,
-            pktId = 0u,
-            payload = byteArrayOf()
-        )
-        Log.i(TAG, "Все пакеты сессии #${ctx.sessionId} собраны! Отправляем FINISH_SESSION серверу")
-        bleConnectionManager.sendPacket(finishPacket)
+        synchronized(ctx) {
+            if (ctx.finishSessionSent) {
+                Log.d(TAG, "FINISH_SESSION для сессии #${ctx.sessionId} уже отправлен")
+                return
+            }
+
+            val sessionUserId = ctx.userId
+            if (sessionUserId == null) {
+                Log.e(TAG, "Не удалось отправить FINISH_SESSION: не задан userId сессии #${ctx.sessionId}")
+                return
+            }
+
+            // Каждое новое сообщение получает новый монотонный req_id.
+            // Сервер отклоняет FINISH_SESSION с прежним req_id как дубликат.
+            val finishReqId = requestIdRepository.next(sessionUserId.toInt())
+            if (finishReqId == null) {
+                Log.e(TAG, "Не удалось выделить req_id для FINISH_SESSION сессии #${ctx.sessionId}")
+                return
+            }
+            val finishPacket = Packet(
+                userId = sessionUserId,
+                msgType = MessageType.FINISH_SESSION,
+                sessionId = ctx.sessionId,
+                flags = 0u,
+                pktId = 0u,
+                payload = byteArrayOf(),
+                reqId = finishReqId
+            )
+            val encryptedFinish = try {
+                packetCrypto.seal(finishPacket, PacketDirection.CLIENT_TO_SERVER)
+            } catch (e: Exception) {
+                Log.e(
+                    TAG,
+                    "Не удалось зашифровать FINISH_SESSION для сессии #${ctx.sessionId}: ${e.javaClass.simpleName}"
+                )
+                return
+            }
+
+            ctx.finishSessionSent = true
+            Log.i(
+                TAG,
+                "Все пакеты сессии #${ctx.sessionId} собраны! Отправляем FINISH_SESSION серверу (reqId=$finishReqId)"
+            )
+            bleConnectionManager.sendPacket(encryptedFinish) { status ->
+                if (status == BluetoothGatt.GATT_SUCCESS) {
+                    Log.i(TAG, "FINISH_SESSION сессии #${ctx.sessionId} записан в BLE")
+                } else {
+                    Log.e(TAG, "Ошибка записи FINISH_SESSION сессии #${ctx.sessionId} по BLE: status=$status")
+                }
+            }
+        }
     }
 
     private fun updateSessionState(
