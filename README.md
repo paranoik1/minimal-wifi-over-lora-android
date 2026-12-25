@@ -30,9 +30,13 @@
 
 ## Галерея
 
-| Стартовый экран | Экран ввода команд | Окно настроек LoRa |
-| :---: | :---: | :---: |
-| <img src="./readme/start_activity.jpg" width="250" alt="Стартовый экран" /> | <img src="./readme/control_activity.jpg" width="250" alt="Экран ввода команд" /> | <img src="./readme/lora_settings.jpg" width="250" alt="Окно настроек LoRa" /> |
+| Регистрация в сети | Стартовый экран |
+| :---: | :---: |
+| <img src="./readme/register.png" width="340" alt="Регистрация в сети" /> | <img src="./readme/start_activity.png" width="340" alt="Стартовый экран" /> |
+
+| Экран ввода команд | Окно настроек LoRa |
+| :---: | :---: |
+| <img src="./readme/control_activity.jpg" width="340" alt="Экран ввода команд" /> | <img src="./readme/lora_settings.jpg" width="340" alt="Окно настроек LoRa" /> |
 
 
 ## Архитектура приложения
